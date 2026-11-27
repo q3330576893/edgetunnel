@@ -1,0 +1,102 @@
+{
+  "checkedAt": "2026-11-27T21:35:53.635Z",
+  "syntheticOnly": true,
+  "test": "tools/test_worker_runtime.cjs",
+  "testSha256": "648732ccc7eadbc8f2521e5349d8b596a7f3fcf234bfe541d9dc1869a4470639",
+  "runtime": "workerd via Miniflare, compatibility_date 2025-11-04, no flags",
+  "passed": true,
+  "rejectedUpgradeTransport": "node:http to the same local workerd runtime; response drained and request closed",
+  "priorFailureReport": "tools/reports/worker-routes-workerd.json",
+  "coverageLimits": [
+    "Synthetic local bindings and outbound fixture only; no deployment or production KV validation",
+    "WebSocket 101, clean close, replay and revocation covered; proxy payload forwarding not exercised"
+  ],
+  "cleanup": {
+    "_worker.js": "completed",
+    "_worker.v2.js": "completed"
+  },
+  "results": [
+    {
+      "file": "_worker.js",
+      "name": "admin-login-pages",
+      "passed": true,
+      "adminStatus": 302,
+      "loginStatus": 200
+    },
+    {
+      "file": "_worker.js",
+      "name": "bridge-capability",
+      "passed": true,
+      "status": 200,
+      "capabilityVerified": true
+    },
+    {
+      "file": "_worker.js",
+      "name": "session-websocket-revocation",
+      "passed": true,
+      "handshakeStatus": 200,
+      "websocketStatus": 101,
+      "websocketClose": {
+        "code": 1000,
+        "readyState": 3
+      },
+      "replayStatus": 409,
+      "revokeStatus": 204,
+      "afterRevokeStatus": 409,
+      "replayClientClosed": true,
+      "afterRevokeClientClosed": true
+    },
+    {
+      "file": "_worker.js",
+      "name": "no-unexpected-outbound",
+      "passed": true,
+      "outboundRequests": 1,
+      "workerSha256": "7588eaf0a898b69d5b901f3be017741ba176f7e4cd80dc3623cd978cf70c02a0"
+    },
+    {
+      "file": "_worker.v2.js",
+      "name": "admin-login-pages",
+      "passed": true,
+      "adminStatus": 302,
+      "loginStatus": 200
+    },
+    {
+      "file": "_worker.v2.js",
+      "name": "bridge-capability",
+      "passed": true,
+      "status": 200,
+      "capabilityVerified": true
+    },
+    {
+      "file": "_worker.v2.js",
+      "name": "session-websocket-revocation",
+      "passed": true,
+      "handshakeStatus": 200,
+      "websocketStatus": 101,
+      "websocketClose": {
+        "code": 1000,
+        "readyState": 3
+      },
+      "replayStatus": 409,
+      "revokeStatus": 204,
+      "afterRevokeStatus": 409,
+      "replayClientClosed": true,
+      "afterRevokeClientClosed": true
+    },
+    {
+      "file": "_worker.v2.js",
+      "name": "no-unexpected-outbound",
+      "passed": true,
+      "outboundRequests": 1,
+      "workerSha256": "7588eaf0a898b69d5b901f3be017741ba176f7e4cd80dc3623cd978cf70c02a0"
+    }
+  ],
+  "versions": {
+    "node": "v24.21.0",
+    "miniflare": "5.20261123.1-beta",
+    "workerd": "1.20261123.1",
+    "ws": "8.21.0",
+    "undici": "7.30.2"
+  },
+  "completedAt": "2026-11-27T21:35:56.527Z"
+}

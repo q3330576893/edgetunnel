@@ -1,0 +1,10 @@
+{
+  "checkedAt": "2026-11-27T21:37:42.978Z",
+  "passed": false,
+  "scope": "One GET to the fixed production version endpoint with the existing project UUID. No login attempt or KV/settings mutation.",
+  "credentialSource": "current local project configuration; value omitted",
+  "expectedVersion": 20261124194656,
+  "status": 200,
+  "observedVersion": 20261110232646,
+  "failureCode": "VERSION_DIFFERS_FROM_LOCAL"
+}

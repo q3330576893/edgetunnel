@@ -1,0 +1,54 @@
+{
+  "HOST": "127.0.0.1",
+  "HOSTS": ["127.0.0.1"],
+  "UUID": "00000000-0000-4000-8000-000000000000",
+  "PATH": "/fixture",
+  "完整节点路径": "/fixture",
+  "LINK": "vless://fixture.invalid",
+  "协议类型": "vless",
+  "传输协议": "ws",
+  "gRPC模式": "gun",
+  "gRPCUserAgent": "",
+  "跳过证书验证": false,
+  "随机路径": false,
+  "启用0RTT": false,
+  "TLS分片": null,
+  "Fingerprint": "chrome",
+  "ALPN": "",
+  "ECH": false,
+  "ECHConfig": {
+    "DNS": "https://dns.fixture.invalid/dns-query",
+    "SNI": "fixture.invalid"
+  },
+  "SS": { "加密方式": "aes-128-gcm", "TLS": true },
+  "优选订阅生成": {
+    "SUBNAME": "Fixture",
+    "TOKEN": "fixture-token",
+    "local": true,
+    "SUB": "subscription.fixture.invalid",
+    "本地IP库": { "随机IP": true, "随机数量": 16, "指定端口": 443 }
+  },
+  "反代": {
+    "PROXYIP": "192.0.2.1:443",
+    "SOCKS5": { "启用": false, "账号": "", "全局": false, "白名单": [] }
+  },
+  "订阅转换配置": {
+    "SUBAPI": "converter.fixture.invalid",
+    "SUBCONFIG": "https://config.fixture.invalid/fixture.ini",
+    "SUBEMOJI": false,
+    "SUBLIST": false
+  },
+  "CF": { "Usage": { "success": false }, "UsageAPI": "" },
+  "TG": { "启用": false, "BotToken": "", "ChatID": "" },
+  "连接复用": {
+    "xmux": {
+      "maxConnections": 4,
+      "maxConcurrency": 0,
+      "cMaxReuseTimes": 0,
+      "hMaxRequestTimes": 0,
+      "hMaxReusableSecs": 3600,
+      "hKeepAlivePeriod": 0
+    }
+  },
+  "加载时间": "2026-11-26T08:00:00Z"
+}

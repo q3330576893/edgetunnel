@@ -1,0 +1,87 @@
+{
+  "checkedAt": "2026-11-27T21:03:19.573Z",
+  "scope": "Fixed project URLs; static GETs, optional login and read-only business endpoints. Normal application access may create access logs. No settings, nodes or KV data are edited.",
+  "authenticatedChecksRequested": false,
+  "loginSucceeded": false,
+  "local": {
+    "htmlSha256": "cfc9436e61ef0279df38e0cd28650e03bc2dd25330ce72603a645435cd6163fb",
+    "workerSha256": "7588eaf0a898b69d5b901f3be017741ba176f7e4cd80dc3623cd978cf70c02a0",
+    "workerVersion": 20261124194656
+  },
+  "checks": [
+    {
+      "name": "local-manifest",
+      "passed": true,
+      "htmlSha256": "cfc9436e61ef0279df38e0cd28650e03bc2dd25330ce72603a645435cd6163fb",
+      "sourceSha256": "d95cbb0441058247f55b698eead61d5c04187817de9869af3635f684f5bae4be"
+    },
+    {
+      "name": "public-admin-login-redirect",
+      "passed": true,
+      "status": 302,
+      "location": "/login"
+    },
+    {
+      "name": "public-login",
+      "passed": true,
+      "status": 200,
+      "bytes": 53241
+    },
+    {
+      "name": "asset:assets/admin/optimizer.b2eb37ceca8c8d4e.css",
+      "passed": true,
+      "status": 200,
+      "sha256": "b2eb37ceca8c8d4eedf50166b85c225f2c11a6e4b6b53f4264485b72197d5c6e",
+      "sriVerified": true,
+      "lazy": true,
+      "bytes": 28519
+    },
+    {
+      "name": "asset:assets/admin/theme.bd798e2a283bee15.css",
+      "passed": true,
+      "status": 200,
+      "sha256": "bd798e2a283bee15b0eea7275b34a16b8021e56b06bb60e173dd4b7b8340cfb5",
+      "sriVerified": true,
+      "lazy": false,
+      "bytes": 21257
+    },
+    {
+      "name": "asset:assets/admin/optimizer.bdddd7fca723bbf3.js",
+      "passed": true,
+      "status": 200,
+      "sha256": "bdddd7fca723bbf3d1de8331706dfdd04edf43b87e70d43dcd5a2a763e527842",
+      "sriVerified": true,
+      "lazy": true,
+      "bytes": 71065
+    },
+    {
+      "name": "pages-html",
+      "passed": true,
+      "status": 200,
+      "sha256": "cfc9436e61ef0279df38e0cd28650e03bc2dd25330ce72603a645435cd6163fb",
+      "bytes": 174325
+    },
+    {
+      "name": "asset:assets/admin/base.e3a49cc7afefe7a8.css",
+      "passed": true,
+      "status": 200,
+      "sha256": "e3a49cc7afefe7a8c22a12f5a4caa964d4e2571339220a4707bcdf4aeeb0a600",
+      "sriVerified": true,
+      "lazy": false,
+      "bytes": 188545
+    },
+    {
+      "name": "asset:assets/admin/app.97c6193be701176c.js",
+      "passed": true,
+      "status": 200,
+      "sha256": "97c6193be701176cd5995f17a3986cec380ff63a72ec516809bf7d1ac3cf97c4",
+      "sriVerified": true,
+      "lazy": false,
+      "bytes": 379929
+    }
+  ],
+  "publicStaticChecksPassed": true,
+  "authenticatedChecksPassed": null,
+  "coverage": "public-static-only",
+  "passed": true
+}

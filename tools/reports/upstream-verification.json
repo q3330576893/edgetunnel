@@ -1,0 +1,33 @@
+{
+  "checkedAt": "2026-11-27T21:25:02.818Z",
+  "passed": true,
+  "upstream": {
+    "repository": "https://github.com/cmliu/edgetunnel",
+    "commit": "b5bcc06467438f99467e9a8b16e6cd3fbfeed4d1",
+    "committedAt": "2026-11-26T17:00:23Z",
+    "sourceUrl": "https://github.com/cmliu/edgetunnel/commit/b5bcc06467438f99467e9a8b16e6cd3fbfeed4d1",
+    "baseCommit": "8723364cf95584f6621f3085c032a17ba4d758d1",
+    "workerGitBlob": "011747fb8f3da2d37c2017f28bc45c78442e9ab2",
+    "workerSha256": "5982354b0ef28d51d7d5dd5c215ecd0540deb6ff82a4c9b77ee15e7d697d85df",
+    "version": "2026-11-24 19:46:56",
+    "netFilesChangedSinceBase": [
+      ".github/workflows/sync.yml",
+      "CHANGELOG",
+      "README.md"
+    ]
+  },
+  "local": {
+    "workerSha256": "7588eaf0a898b69d5b901f3be017741ba176f7e4cd80dc3623cd978cf70c02a0",
+    "version": "2026-11-24 19:46:56"
+  },
+  "checks": {
+    "workerUnchangedSinceBase": true,
+    "matchingVersion": true,
+    "identicalProxyDispatch": true,
+    "identicalProxyHandler": true,
+    "matchingEntrypoints": true,
+    "localPagesOriginMarkerPresent": true,
+    "localPageCacheMarkersPresent": true,
+    "localNodeApiMarkersPresent": true
+  }
+}

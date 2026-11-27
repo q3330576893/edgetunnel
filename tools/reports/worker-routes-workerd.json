@@ -1,0 +1,50 @@
+{
+  "checkedAt": "2026-11-27T21:07:16.646Z",
+  "syntheticOnly": true,
+  "runtime": "workerd via Miniflare, compatibility_date 2025-11-04, no flags",
+  "passed": false,
+  "cleanup": {
+    "_worker.js": "started"
+  },
+  "results": [
+    {
+      "file": "_worker.js",
+      "name": "admin-login-pages",
+      "passed": true,
+      "adminStatus": 302,
+      "loginStatus": 200
+    },
+    {
+      "file": "_worker.js",
+      "name": "bridge-capability",
+      "passed": true,
+      "status": 200,
+      "capabilityVerified": true
+    },
+    {
+      "file": "_worker.js",
+      "name": "session-websocket-revocation",
+      "passed": true,
+      "handshakeStatus": 200,
+      "websocketStatus": 101,
+      "replayStatus": 409,
+      "revokeStatus": 204,
+      "afterRevokeStatus": 409
+    },
+    {
+      "file": "_worker.js",
+      "name": "no-unexpected-outbound",
+      "passed": true,
+      "outboundRequests": 1,
+      "workerSha256": "7588eaf0a898b69d5b901f3be017741ba176f7e4cd80dc3623cd978cf70c02a0"
+    }
+  ],
+  "hostFailure": {
+    "code": "ECONNRESET",
+    "message": "read ECONNRESET",
+    "stack": [
+      "Error: read ECONNRESET",
+      "    at TCP.onStreamRead (node:internal/stream_base_commons:216:20)"
+    ]
+  }
+}

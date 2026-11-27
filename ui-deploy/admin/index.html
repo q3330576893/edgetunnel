@@ -1,0 +1,3444 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width,initial-scale=1">
+	<meta name="robots" content="noindex, nofollow">
+	<title>管理后台</title>
+	<!-- CDN 镜像优选：jsDelivr 的默认域名在国内（尤其移动网络）常被阻断，所以不写死任何一个域名
+	     （写死只是把故障挪个地方），改为运行时并行探测：四个镜像同时探同一个 1KB 文件，谁先返回就用谁，
+	     三个资源全部从它加载。并发探测已经保证选中的是活的，因此不再保留逐级降级链。 -->
+	<script data-cfasync="false">
+		(function () {
+			'use strict';
+
+			var MIRRORS = ['https://testingcf.jsdelivr.net', 'https://gcore.jsdelivr.net', 'https://originfastly.jsdelivr.net', 'https://cdn.jsdelivr.net'];
+			var PROBE_PATH = '/npm/leaflet@1.9.4/package.json';   // 约 1KB，够小够快，且与实际资源同一个服务端
+			var PROBE_TIMEOUT_MS = 3000;
+			var ASSET_TIMEOUT_MS = 20000;                          // 仅用于兜住「一直不返回」，让 ready 有确定的结局
+			var QRCODE_PATH = '/npm/@keeex/qrcodejs-kx@1.0.2/qrcode.min.js';
+			var LEAFLET_CSS_PATH = '/npm/leaflet@1.9.4/dist/leaflet.css';
+			var LEAFLET_JS_PATH = '/npm/leaflet@1.9.4/dist/leaflet.js';
+
+			// 解析期同步抓自身当 DOM 锚点：注入的 <link> 插在它之后，就刚好排在页面自带那个巨型 <style> 前面。
+			// 页内 html.dark-mode .leaflet-popup-content-wrapper 等覆盖样式靠「后加载者胜出」压过 leaflet.css，
+			// 顺序反了会样式回归，所以不能简单 append 到 head 末尾。
+			var ANCHOR = document.currentScript || null;
+
+			var state = { qrcode: false, leaflet: false };
+			var settledCount = 0, TOTAL_TASKS = 3, resolveReady = null, reportedOnce = false;
+			var probeLog = [], mirror = null;
+			var probeDoneCount = 0, assetsDone = false;
+
+			window.__cdnLibs = { ready: new Promise(function (resolve) { resolveReady = resolve; }), mirror: null, loaded: state };
+
+			// ready 只 resolve 一次且永不 reject：调用方可以放心挂 then，不需要 catch
+			// 三个资源全部结算后顺手打一份诊断报告：此时每个资源的真实落点都已确定
+			function markSettled() {
+				settledCount = settledCount + 1;
+				if (settledCount >= TOTAL_TASKS) { assetsDone = true; resolveReady(); maybeReport(); }
+			}
+
+			// 报告要等「资源都结算完」且「探测都有结果」再打，否则慢的镜像会显示成未返回，
+			// 看上去像失败。探测本身有 3000ms 上限，所以最多多等这么久，不会挂住。
+			function maybeReport() {
+				if (!assetsDone || probeDoneCount < MIRRORS.length) return;
+				printReport();
+			}
+
+			// ===== 控制台诊断输出 =====
+			// 线上排查不必翻 Network 面板：这一条就说清了这次用的是哪个镜像、四个镜像各自多快。
+			// 任何时候想再看一遍：__cdnLibs.printReport()
+			function shortHost(base) { return base ? String(base).replace(/^https?:\/\//, '') : '—'; }
+
+			function padRight(text, width) {
+				var s = String(text);
+				while (s.length < width) s = s + ' ';
+				return s;
+			}
+
+			// 控制台是等宽字体，中文占两格：按「显示宽度」补齐，中英混排的列才真正对齐
+			function textWidth(text) {
+				var s = String(text), w = 0;
+				for (var i = 0; i < s.length; i = i + 1) {
+					w = w + (s.charCodeAt(i) > 0x2E80 ? 2 : 1);
+				}
+				return w;
+			}
+
+			function padLeft(text, width) {
+				var s = String(text);
+				while (textWidth(s) < width) s = ' ' + s;
+				return s;
+			}
+
+			function printReport() {
+				if (reportedOnce) return;
+				if (!window.console || !window.console.info) return;
+				reportedOnce = true;
+
+				// 成功的按延迟升序排前面，失败/未返回的排后面 —— 一眼就能看出这次为什么选了它
+				var list = [];
+				for (var i = 0; i < MIRRORS.length; i = i + 1) {
+					var hit = null;
+					for (var j = 0; j < probeLog.length; j = j + 1) {
+						if (probeLog[j].base === MIRRORS[i]) { hit = probeLog[j]; break; }
+					}
+					list.push({ base: MIRRORS[i], ok: !!(hit && hit.ok), ms: hit ? hit.ms : -1, seen: !!hit });
+				}
+				list.sort(function (a, b) {
+					if (a.ok !== b.ok) return a.ok ? -1 : 1;
+					if (a.ok && b.ok) return a.ms - b.ms;
+					return 0;
+				});
+
+				var lines = ['[jsDelivrCDN] 镜像优选结果 → ' + shortHost(mirror)];
+				for (var k = 0; k < list.length; k = k + 1) {
+					var item = list[k];
+					var status = item.ok ? (item.ms + 'ms') : (item.seen ? '失败/超时' : '未返回');
+					lines.push('  ' + (k + 1) + '. ' + padRight(shortHost(item.base), 27) + padLeft(status, 10) +
+						(item.base === mirror ? '   ← 使用中' : ''));
+				}
+				console.info(lines.join('\n'));
+			}
+
+			window.__cdnLibs.printReport = printReport;   // 手动复看：__cdnLibs.printReport()
+
+			// 并行竞速：4 个镜像同时探，第一个成功返回的立即胜出。不用 Promise.all —— 那等于等最慢的那个。
+			// 全部失败或超时则回调 null，退回 MIRRORS[0] 尽力而为：此时没有备选，失败即为功能降级。
+			function raceProbe(onWin) {
+				if (!window.fetch) { probeDoneCount = MIRRORS.length; onWin(null); return; }
+				var decided = false, pending = 0;
+				function win(base) { if (decided) return; decided = true; onWin(base); }
+				function lose() { pending = pending - 1; if (pending <= 0 && !decided) { decided = true; onWin(null); } }
+				for (var mi = 0; mi < MIRRORS.length; mi = mi + 1) {
+					(function (base) {
+						pending = pending + 1;
+						var probeStart = Date.now();
+						var finished = false, ctrl = null, timer = null;
+						function finish(ok) {
+							if (finished) return;
+							finished = true;
+							if (timer) { clearTimeout(timer); timer = null; }
+							// 无论胜负都记一条：报告里能看到 4 个镜像各自的真实往返耗时
+							probeLog.push({ base: base, ok: ok, ms: Date.now() - probeStart });
+							probeDoneCount = probeDoneCount + 1;
+							if (ok) win(base); else lose();
+							maybeReport();
+						}
+						try { if (typeof AbortController !== 'undefined') ctrl = new AbortController(); } catch (e0) { ctrl = null; }
+						timer = setTimeout(function () {           // 超时＝不可达，别让没响应的镜像拖住注入
+							if (ctrl) { try { ctrl.abort(); } catch (e1) { } }
+							finish(false);
+						}, PROBE_TIMEOUT_MS);
+						try {
+							// no-cors：通就算赢，不读内容，省掉预检与解析开销
+							window.fetch(base + PROBE_PATH, { mode: 'no-cors', cache: 'no-store', credentials: 'omit', signal: ctrl ? ctrl.signal : undefined })
+								.then(function () { finish(true); }, function () { finish(false); });
+						} catch (e2) { finish(false); }
+					})(MIRRORS[mi]);
+				}
+			}
+
+			// 单次加载：镜像已经由并发探测选定，这里只发一次请求，不做重试。
+			// 失败就如实降级（地图/二维码本轮不可用），不再有备选镜像可换。
+			function loadAsset(kind, path, label, flagKey) {
+				var el = document.createElement(kind === 'js' ? 'script' : 'link');
+				if (kind === 'js') {
+					el.async = false;                             // 与原有同步脚本保持一致的执行顺序
+					el.setAttribute('data-cfasync', 'false');      // 规避 Cloudflare Rocket Loader 改写
+					el.src = mirror + path;
+				} else {
+					el.rel = 'stylesheet';
+					el.href = mirror + path;
+				}
+
+				var done = false, timer = null;
+				function settle(ok) {
+					if (done) return;
+					done = true;
+					if (timer) { clearTimeout(timer); timer = null; }
+					if (ok) {
+						if (flagKey) state[flagKey] = true;
+					} else if (window.console && window.console.warn) {
+						console.warn('[jsDelivrCDN] 资源加载失败: ' + label + '（镜像 ' + mirror + '）');
+					}
+					markSettled();
+				}
+				el.onload = function () { settle(true); };
+				el.onerror = function () { settle(false); };
+				timer = setTimeout(function () { settle(false); }, ASSET_TIMEOUT_MS);
+
+				if (kind === 'js') {
+					(document.head || document.documentElement).appendChild(el);
+				} else if (ANCHOR && ANCHOR.parentNode) {
+					ANCHOR.parentNode.insertBefore(el, ANCHOR.nextSibling);   // 落在锚点之后、页面 <style> 之前
+				} else {
+					var headNode = document.head || document.documentElement;
+					headNode.insertBefore(el, headNode.getElementsByTagName('style')[0] || null);   // 兜底也守住层叠顺序
+				}
+			}
+
+			function injectAll(base) {
+				mirror = base;
+				window.__cdnLibs.mirror = base;
+				// CSS 先发起；层叠顺序由插入位置保证，与下载完成顺序无关
+				loadAsset('css', LEAFLET_CSS_PATH, 'leaflet.css', null);
+				loadAsset('js', QRCODE_PATH, 'qrcode.min.js', 'qrcode');
+				loadAsset('js', LEAFLET_JS_PATH, 'leaflet.js', 'leaflet');
+			}
+
+			function boot() {
+				raceProbe(function (winner) {
+					var chosen = winner || MIRRORS[0];
+					if (window.console && window.console.info) {
+						console.info('[jsDelivrCDN] 镜像选定 → ' + chosen + ' （' + (winner ? '并行探测胜出' : '探测无结果，退回首选') + '）');
+					}
+					injectAll(chosen);
+				});
+			}
+
+			try {
+				boot();
+			} catch (err) {
+				// 引导自身异常绝不能冒到全局（否则有白屏风险）：退回原始域名尽力而为
+				if (window.console && window.console.warn) console.warn('[jsDelivrCDN] 引导脚本异常，回退原始域名', err);
+				try {
+					injectAll(MIRRORS[MIRRORS.length - 1]);
+				} catch (e3) {
+					settledCount = TOTAL_TASKS;
+					resolveReady();   // 一个资源都没发出去，别让 ready 永远悬着
+				}
+			}
+		})();
+	</script>
+	<link rel="preload" as="script" href="https://edt-glass-ui.pages.dev/assets/admin/app.97c6193be701176c.js" crossorigin="anonymous" integrity="sha384-L+kevpPzcXhR3Iha6VHKVajwZ6tkvGubrDSqs7y9Yuou6FMpsEGrMrSR5GGEo+R0">
+	<link rel="preconnect" href="https://fonts.googleapis.com">
+	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+	<link
+		href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Fira+Code:wght@400;500&family=Orbitron:wght@700;800;900&display=swap"
+		rel="stylesheet" media="print" onload="this.media='all';this.onload=null">
+	<noscript>
+		<link rel="stylesheet"
+			href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Fira+Code:wght@400;500&family=Orbitron:wght@700;800;900&display=swap">
+	</noscript>
+	<!-- Leaflet Map Resources -->
+	<link rel="stylesheet" href="https://edt-glass-ui.pages.dev/assets/admin/base.e3a49cc7afefe7a8.css" crossorigin="anonymous" integrity="sha384-jnrTZzamLzsQ+SROhVPX6ILmcaTdzIzMsTkR4Mps4ZqcAGhW3iLayRQYQB1aRWkH">
+
+<link rel="stylesheet" href="https://edt-glass-ui.pages.dev/assets/admin/theme.bd798e2a283bee15.css" id="liquid-glass" crossorigin="anonymous" integrity="sha384-+/CumrTpzrF+jOrpVBImYyYAlQ6rTxBh0mDxAU21fDuYI9dPi1nHj/JwWQuVIX7b"></head>
+
+<body>
+	<!-- 管理后台容器 -->
+	<div class="page-wrapper">
+		<div class="card-container workspace-shell">
+			
+<div class="success-message" id="successMsg"></div>
+<div class="error-message" id="errorMsg"></div>
+<div class="header">
+				<div class="header-title"><p class="workspace-eyebrow">EDGETUNNEL / 管理面板</p>
+					<h1 id="pageTitle">加载中...</h1><p class="workspace-intro">订阅、节点与连接设置，一处管理。</p>
+				</div>
+				<div class="header-buttons">
+					<button type="button" class="btn btn-mode-toggle" id="modeToggleBtn" onclick="toggleUserMode()">🐣
+						我是小白！我想简单点！</button>
+					<button type="button" class="btn btn-danger btn-reset"
+						onclick="resetConfigWithConfirm()">⚠️重置配置</button>
+					<button type="button" class="btn btn-primary" onclick="logout()">👋退出登录</button>
+				</div>
+			</div>
+<aside class="workspace-rail" aria-label="工作区导航"><a class="workspace-brand" href="#subscriptionWorkspace"><span class="workspace-brand-mark" aria-hidden="true">e</span><span>edgetunnel<small>连接工作区</small></span></a><nav class="workspace-nav" aria-label="管理面板分区"><a href="#subscriptionWorkspace"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="5"/><path d="M8 9h8M8 13h6M8 17h4"/></svg><span>订阅入口<small>复制与导入</small></span></a><a href="#nodeWorkspace"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M12 7v5M5 16v-4h14v4"/></svg><span>节点管理<small>状态与维护</small></span></a><a href="#settingsWorkspace"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg><span>连接设置<small>订阅与高级配置</small></span></a><a href="#monitorWorkspace"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13h4l3-7 4 13 3-6h4"/></svg><span>运行概览<small>网络与请求统计</small></span></a></nav><div class="workspace-rail-footer"><span class="workspace-rail-label">外观与帮助</span><div class="social-links">
+				<!-- 主题切换按钮 -->
+				<button type="button" class="social-link theme-toggle" id="themeToggle" title="切换日间模式"
+					onclick="toggleTheme()">
+					<!-- 太阳图标 (日间模式显示) -->
+					<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" class="theme-icon sun-icon">
+						<circle cx="12" cy="12" r="5" fill="currentColor" />
+						<g stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none">
+							<line x1="12" y1="1" x2="12" y2="3" />
+							<line x1="12" y1="21" x2="12" y2="23" />
+							<line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+							<line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+							<line x1="1" y1="12" x2="3" y2="12" />
+							<line x1="21" y1="12" x2="23" y2="12" />
+							<line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+							<line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+						</g>
+					</svg>
+					<!-- 月亮图标 (夜间模式显示) -->
+					<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" class="theme-icon moon-icon">
+						<path fill="currentColor" d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+					</svg>
+				</button>
+				<!-- GitHub 链接 -->
+				<a href="https://github.com/cmliu/edgetunnel" target="_blank" rel="noopener" class="social-link"
+					title="GitHub">
+					<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+						<path fill="currentColor"
+							d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385c.6.105.825-.255.825-.57c0-.285-.015-1.23-.015-2.235c-3.015.555-3.795-.735-4.035-1.41c-.135-.345-.72-1.41-1.23-1.695c-.42-.225-1.02-.78-.015-.795c.945-.015 1.62.87 1.845 1.23c1.08 1.815 2.805 1.305 3.495.99c.105-.78.42-1.305.765-1.605c-2.67-.3-5.46-1.335-5.46-5.925c0-1.305.465-2.385 1.23-3.225c-.12-.3-.54-1.53.12-3.18c0 0 1.005-.315 3.3 1.23c.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23c.66 1.65.24 2.88.12 3.18c.765.84 1.23 1.905 1.23 3.225c0 4.605-2.805 5.625-5.475 5.925c.435.375.81 1.095.81 2.22c0 1.605-.015 2.895-.015 3.3c0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12Z" />
+					</svg>
+				</a>
+				<!-- Telegram 链接 -->
+				<a href="https://t.me/CMLiussss" target="_blank" rel="noopener" class="social-link" title="Telegram">
+					<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+						<path fill="currentColor"
+							d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12a12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472c-.18 1.898-.962 6.502-1.36 8.627c-.168.9-.499 1.201-.82 1.23c-.696.065-1.225-.46-1.9-.902c-1.056-.693-1.653-1.124-2.678-1.8c-1.185-.78-.417-1.21.258-1.91c.177-.184 3.247-2.977 3.307-3.23c.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345c-.48.33-.913.49-1.302.48c-.428-.008-1.252-.241-1.865-.44c-.752-.245-1.349-.374-1.297-.789c.027-.216.325-.437.893-.663c3.498-1.524 5.83-2.529 6.998-3.014c3.332-1.386 4.025-1.627 4.476-1.635z" />
+					</svg>
+				</a>
+				<div class="social-link social-version" id="versionBadge" title="当前版本" role="button" tabindex="0"
+					onclick="openVersionInfoModal()" onkeydown="onVersionBadgeKeydown(event)" hidden
+					style="display: none;">
+					<span id="versionValue"></span>
+				</div>
+				<!-- 返回顶部按钮 -->
+				<button type="button" class="social-link" title="返回顶部" onclick="scrollToTop()">
+					<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+						<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+							stroke-linejoin="round" d="M12 19V5M5 12l7-7l7 7" />
+					</svg>
+				</button>
+			</div></div></aside>
+<main class="workspace-main" id="workspaceMain"><div class="workspace-primary"><section class="workspace-section " id="subscriptionWorkspace" aria-labelledby="subscriptionWorkspaceTitle"><div class="workspace-section-heading"><div><p class="workspace-eyebrow">QUICK ACCESS</p><h2 id="subscriptionWorkspaceTitle">订阅入口</h2></div><p>选择客户端格式，复制即可使用。</p></div><div id="linksModule" class="module">
+				<div class="module-title" onclick="toggleModule(this)">
+					📋 获取节点链接
+					<svg class="collapse-icon" viewBox="0 0 24 24">
+						<path d="M7 10l5 5 5-5z" />
+					</svg>
+				</div>
+				<div class="form-group">
+					<label for="LinkURL">节点链接格式</label>
+					<div class="input-wrapper subscription-link-wrapper">
+						<input type="text" id="LinkURL" title="节点链接格式" readonly>
+						<div class="btn-container">
+							<button type="button" class="btn btn-qrcode" onclick="showQRCode('LinkURL')">📱二维码</button>
+							<button type="button" class="btn btn-primary"
+								onclick="copySubscription('LinkURL')">复制节点</button>
+						</div>
+					</div>
+				</div>
+				<div class="form-group">
+					<div class="label-with-hint">
+						<label for="subLink">自适应订阅</label>
+						<button type="button" class="inline-hint-btn" title="查看订阅鉴权 TOKEN 说明"
+							onclick="showAuthTokenHelpModal('token')" aria-label="查看订阅鉴权 TOKEN 说明">!</button>
+					</div>
+					<div class="input-wrapper subscription-link-wrapper">
+						<input type="text" id="subLink" title="自适应订阅" readonly>
+						<div class="btn-container">
+							<button type="button" class="btn btn-qrcode" onclick="showQRCode('subLink')">📱二维码</button>
+							<button type="button" class="btn btn-primary"
+								onclick="copySubscription('subLink')">复制订阅</button>
+						</div>
+					</div>
+				</div>
+				<div class="module-content">
+					<div class="form-group">
+						<label for="base64Link">Base64订阅</label>
+						<div class="input-wrapper subscription-link-wrapper">
+							<input type="text" id="base64Link" title="Base64订阅" readonly>
+							<div class="btn-container">
+								<button type="button" class="btn btn-qrcode"
+									onclick="showQRCode('base64Link')">📱二维码</button>
+								<button type="button" class="btn btn-primary"
+									onclick="copySubscription('base64Link')">复制订阅</button>
+							</div>
+						</div>
+					</div>
+					<div class="form-group">
+						<label for="clashLink">Clash订阅</label>
+						<div class="input-wrapper subscription-link-wrapper">
+							<input type="text" id="clashLink" title="Clash订阅" readonly>
+							<div class="btn-container">
+								<button type="button" class="btn btn-qrcode"
+									onclick="showQRCode('clashLink')">📱二维码</button>
+								<button type="button" class="btn btn-primary"
+									onclick="copySubscription('clashLink')">复制订阅</button>
+							</div>
+						</div>
+					</div>
+					<div class="form-group">
+						<label for="singboxLink">SingBox订阅</label>
+						<div class="input-wrapper subscription-link-wrapper">
+							<input type="text" id="singboxLink" title="SingBox订阅" readonly>
+							<div class="btn-container">
+								<button type="button" class="btn btn-qrcode"
+									onclick="showQRCode('singboxLink')">📱二维码</button>
+								<button type="button" class="btn btn-primary"
+									onclick="copySubscription('singboxLink')">复制订阅</button>
+							</div>
+						</div>
+					</div>
+					<div class="form-group tg-web-proxy-hidden" id="tgWebProxyGroup">
+						<label for="tgWebProxyLink">TG WEB代理</label>
+						<div class="input-wrapper subscription-link-wrapper">
+							<input type="text" id="tgWebProxyLink" title="TG WEB代理" readonly>
+							<div class="btn-container">
+								<button type="button" class="btn btn-tg-import"
+									onclick="importTGWebProxy()">一键导入</button>
+								<button type="button" class="btn btn-primary"
+									onclick="copySubscription('tgWebProxyLink')">复制链接</button>
+							</div>
+						</div>
+					</div>
+				</div>
+			</div></section>
+<section class="workspace-section " id="nodeWorkspace" aria-labelledby="nodeWorkspaceTitle"><div class="workspace-section-heading"><div><p class="workspace-eyebrow">NODE POOL</p><h2 id="nodeWorkspaceTitle">节点管理</h2></div><p>查看刷新结果，按需维护节点池。</p></div><div class="module" id="autoNodesModule">
+				<div class="module-title" onclick="toggleModule(this)">
+					🔄 节点自动刷新
+					<svg class="collapse-icon" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z" /></svg>
+				</div>
+				<div class="module-content">
+					<div class="form-group">
+						<label>节点池状态</label>
+						<div id="autoNodesStatus" style="padding:10px 14px;border-radius:12px;background:rgba(255,255,255,0.55);font-size:13.5px;line-height:1.6;">读取中...</div>
+					</div>
+					<div class="form-group">
+						<label>上次刷新时间</label>
+						<input type="text" id="autoNodesLastUpdate" readonly value="—">
+					</div>
+					<div class="form-group">
+						<label>存活统计</label>
+						<input type="text" id="autoNodesStats" readonly value="—">
+					</div>
+					<div class="btn-container">
+						<button class="btn btn-primary" id="autoNodesRefreshBtn" onclick="refreshNodesNow()">🚀 立即刷新节点</button>
+						<button class="btn" onclick="loadNodesStatus()">🔍 查看状态</button>
+						<button class="btn" id="autoNodesCleanBtn" onclick="cleanNodesNow()" style="background:linear-gradient(180deg,#ff9f43 0%,#f97316 55%,#ea580c 100%) !important;color:#fff !important;">🧹 清理死节点</button>
+						<button class="btn" id="autoNodesRestoreBtn" onclick="restoreNodesNow()" style="font-size:12.5px;">↩️ 恢复备份</button>
+					</div>
+					<div class="form-group" style="margin-top:14px;">
+						<div style="font-size:12px;line-height:1.7;opacity:0.7;">
+							⏰ Cloudflare Cron 每 6 小时自动刷新。采用「只增不减」策略：保留已验证节点，追加新测速通过的节点。
+						</div>
+					</div>
+				</div>
+			</div></section></div><section class="workspace-section " id="settingsWorkspace" aria-labelledby="settingsWorkspaceTitle"><div class="workspace-section-heading"><div><p class="workspace-eyebrow">CONFIGURATION</p><h2 id="settingsWorkspaceTitle">连接设置</h2></div><p>常用选项在前，进阶配置按需展开。</p></div><div class="module" id="preferredSubscriptionModule">
+				<div class="module-title non-collapsible">
+					⚡️ 优选订阅生成
+				</div>
+				<div class="module-content">
+
+					<div class="form-group">
+						<label for="ipMode">优选订阅模式</label>
+						<select id="ipMode" title="优选订阅模式" onchange="updateIPMode()">
+							<option value="generator">优选订阅生成器（抄作业，直接使用大佬优选好的结果）</option>
+							<option value="random">随机优选（根据订阅时的网络自动下发对应网络的官方优选）</option>
+							<option value="custom">自定义订阅（支持汇聚订阅）</option>
+						</select>
+					</div>
+
+					<div id="randomIPSection" class="form-group">
+						<label for="randomCount">随机优选数量</label>
+						<input type="number" id="randomCount" title="随机优选数量 1~99" min="1" max="99" value="16"
+							onchange="markModified('sub')" oninput="if(this.value>99){this.value=99;}">
+					</div>
+
+					<div id="portSection" class="form-group hidden-section">
+						<label for="specifiedPort">指定优选端口</label>
+						<select id="specifiedPort" onchange="markModified('sub')">
+							<option value="-1">随机端口</option>
+							<option value="443">443</option>
+							<option value="2053">2053</option>
+							<option value="2083">2083</option>
+							<option value="2087">2087</option>
+							<option value="2096">2096</option>
+							<option value="8443">8443</option>
+						</select>
+					</div>
+
+					<div id="customIPSection" class="form-group hidden-section">
+						<div class="label-with-hint">
+							<label for="customIPs">自定义优选</label>
+							<button type="button" class="inline-hint-btn" title="查看自定义优选 填写说明"
+								onclick="showAuthTokenHelpModal('customIPs')" aria-label="查看自定义优选 填写说明">!</button>
+						</div>
+						<div class="line-editor line-editor-wrap" id="subCustomEditor">
+							<div class="gutter" aria-hidden="true">
+								<pre>1</pre>
+							</div>
+							<div class="editor-area">
+								<div class="line-shades" aria-hidden="true">
+									<div class="shade-line"></div>
+								</div>
+								<pre class="line-highlight" aria-hidden="true"></pre>
+								<textarea id="customIPs" title="自定义优选地址" wrap="soft" placeholder="www.visa.cn#优选域名
+104.24.0.232:8443#优选IPv4
+[2606:4700::]:2053#优选IPv6" onchange="markModified('sub')"></textarea>
+							</div>
+						</div>
+					</div>
+
+					<div id="generatorSection" class="form-group hidden-section">
+						<label for="generatorURL">优选订阅生成器</label>
+						<input type="text" id="generatorURL" title="优选订阅生成器" placeholder="sub.cmliussss.net"
+							onchange="processGeneratorURL()" oninput="processGeneratorURL()">
+					</div>
+
+					<div class="module-footer">
+						<button type="button" class="btn btn-online-optimize btn-with-icon hidden-section" id="onlineOptimizeBtn"
+							onclick="openOptimizeStartModal()"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"
+								viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+								stroke-linejoin="round" aria-hidden="true" focusable="false"><polygon
+									points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" /></svg>开始优选</button>
+						<button type="button" class="btn btn-api-optimize btn-with-icon hidden-section" id="apiOptimizeBtn"
+							onclick="openAPIOptimizeModal()"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"
+								viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+								stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 22v-5" /><path
+									d="M9 8V2" /><path d="M15 8V2" /><path
+									d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" /></svg>订阅接口</button>
+						<button type="button" class="btn btn-chain-proxy btn-with-icon hidden-section" id="chainProxyBtn"
+							onclick="openChainProxyModal()"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"
+								viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+								stroke-linejoin="round" aria-hidden="true" focusable="false"><path
+									d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path
+									d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>链式代理</button>
+						<div class="btn-group">
+							<button type="button" class="btn btn-secondary" onclick="cancelEdit('sub')" disabled
+								id="cancelSubBtn">取消</button>
+							<button type="button" class="btn btn-primary" onclick="saveSub()" disabled
+								id="saveSubBtn">保存</button>
+						</div>
+					</div>
+				</div>
+			</div>
+<div id="detailsModule" class="module collapsed advanced-module mode-always-visible">
+				<div class="module-title" onclick="toggleModule(this)">
+					⚙️ 详细配置信息
+					<svg class="collapse-icon" viewBox="0 0 24 24">
+						<path d="M7 10l5 5 5-5z" />
+					</svg>
+				</div>
+				<div class="module-content">
+
+					<div class="form-group">
+						<label for="subName">订阅名称</label>
+						<input type="text" id="subName" title="订阅名称" onchange="markModified('config')">
+					</div>
+
+					<div class="form-group">
+						<label for="nodeHost">HOST</label>
+						<input type="text" id="nodeHost" title="节点域名" readonly>
+					</div>
+
+					<div class="form-group">
+						<div class="label-with-hint">
+							<label for="nodeUUID">UUID</label>
+							<button type="button" class="inline-hint-btn" title="查看 UUID 说明"
+								onclick="showAuthTokenHelpModal('uuid')" aria-label="查看 UUID 说明">!</button>
+						</div>
+						<input type="text" id="nodeUUID" title="用于节点验证的UUID 仅可通过 'UUID'环境变量 进行修改" readonly>
+					</div>
+
+					<div class="form-group">
+						<label for="nodePATH">PATH</label>
+						<input type="text" id="nodePATH" title="节点的伪装路径 仅可通过 'PATH'环境变量 进行修改">
+					</div>
+
+					<div class="mobile-compact-grid">
+						<div class="form-group mobile-half" id="protocolGroup">
+							<label for="protocol">节点协议</label>
+							<select id="protocol" title="节点协议" onchange="updateProtocol(); markModified('config')">
+								<option value="vless">VLESS</option>
+								<option value="trojan">Trojan</option>
+							</select>
+						</div>
+
+						<div class="form-group" id="ssMethodGroup" style="display: none;"
+							title="Shadowsocks 的加密方式，推荐使用 aes-128-gcm 以获得更好的性能和兼容性。">
+							<label for="ssMethod">加密方式</label>
+							<select id="ssMethod" onchange="markModified('config')">
+								<option value="aes-128-gcm">aes-128-gcm（CPU消耗少速度快）</option>
+								<option value="aes-256-gcm">aes-256-gcm（在性能不佳的老设备上，加解密速度会变慢）</option>
+							</select>
+						</div>
+
+						<div class="form-group" id="ssTLSGroup" style="display: none;" title="传输层TLS加密">
+							<label for="ssTLS">TLS</label>
+							<select id="ssTLS" onchange="handleSSTLSChange(event)">
+								<option value="true">启用（开启TLS，速度不会比VLESS/Trojan更快，因为Shadowsocks自带AEAD加密）</option>
+								<option value="false">关闭</option>
+							</select>
+						</div>
+
+						<div class="form-group mobile-half" id="transportGroup" style="display: none;">
+							<label>传输协议</label>
+							<select id="transport" title="传输协议" onchange="handleTransportChange()">
+								<option value="ws">WebSocket 速度快！(适合大多数场景)</option>
+								<option value="xhttp">XHTTP 长连接不断流！(适合AI长思考、单线程下载)</option>
+								<option value="grpc">gRPC 花里胡笑！</option>
+							</select>
+						</div>
+
+						<div class="form-group xmux-row" id="xmuxRow" style="display: none;">
+							<label class="xmux-row-label" for="xmuxEnabled">连接复用</label>
+							<div class="xmux-row-body">
+								<div class="checkbox-group">
+									<input type="checkbox" id="xmuxEnabled"
+										title="XHTTP 传输协议下复用 HTTP 连接，减少连接建立与握手开销"
+										onchange="handleXmuxEnabledChange(event)">
+									<label for="xmuxEnabled" class="checkbox-label"
+										title="XHTTP 传输协议下复用 HTTP 连接，减少连接建立与握手开销">启用</label>
+								</div>
+								<div class="xmux-controls">
+									<button type="button" class="btn btn-xmux-detail xmux-detail-btn" id="xmuxDetailBtn"
+										onclick="openXmuxModal()">⚙️ 参数配置</button>
+								</div>
+							</div>
+						</div>
+
+						<div class="form-group mobile-half" id="grpcModeGroup" style="display: none;">
+							<label for="grpcMode">gRPC模式</label>
+							<select id="grpcMode" title="gRPC模式" onchange="markModified('config')">
+								<option value="gun">gun 普通模式</option>
+								<option value="multi">multi 并发模式</option>
+							</select>
+						</div>
+
+						<div class="form-group" id="grpcUserAgentGroup" style="display: none;">
+							<label for="grpcUserAgent"
+								title="用于客户端发起 gRPC 请求时的 User-Agent。&#10;Clash/Mihomo 内核使用默认 UA 时，可能被 Cloudflare 误判为 DDoS 异常流量并拦截。&#10;若客户端为 Clash/Mihomo，请务必设置此项。">gRPC
+								UA</label>
+							<div class="input-wrapper grpc-ua-wrapper">
+								<input type="text" id="grpcUserAgent"
+									title="用于客户端发起 gRPC 请求时的 User-Agent。&#10;Clash/Mihomo 内核使用默认 UA 时，可能被 Cloudflare 误判为 DDoS 异常流量并拦截。&#10;若客户端为 Clash/Mihomo，请务必设置此项。"
+									onchange="markModified('config')">
+								<button type="button" class="grpc-ua-action"
+									onclick="fillCurrentGrpcUA()">获取当前UA</button>
+							</div>
+						</div>
+
+						<div class="form-group mobile-half" id="alpnGroup" style="display: none;">
+							<label for="alpn"
+								title="ALPN（Application-Layer Protocol Negotiation）应用层协议协商。&#10;默认「客户端自动协商」由客户端自行决定协议，兼容性最佳。&#10;手动指定后节点将固定使用所选协议集，若与客户端或网络环境不兼容，最坏情况会导致节点无法连接。">ALPN</label>
+							<select id="alpn"
+								title="ALPN（Application-Layer Protocol Negotiation）应用层协议协商。&#10;默认「客户端自动协商」由客户端自行决定协议，兼容性最佳。&#10;手动指定后节点将固定使用所选协议集，若与客户端或网络环境不兼容，最坏情况会导致节点无法连接。"
+								onchange="handleALPNChange(event)">
+								<option value="">客户端自动协商</option>
+								<option value="h3">h3</option>
+								<option value="h2">h2</option>
+								<option value="http/1.1">http/1.1</option>
+								<option value="h3,h2">h3,h2</option>
+								<option value="h2,http/1.1">h2,http/1.1</option>
+								<option value="h3,h2,http/1.1">h3,h2,http/1.1</option>
+							</select>
+						</div>
+
+						<div class="form-group mobile-half" id="fingerprintGroup">
+							<label for="fingerprint">指纹伪装</label>
+							<select id="fingerprint" title="浏览器指纹"
+								onchange="handleFingerprintChange(); markModified('config')">
+								<option value="chrome">chrome（支持ECH）</option>
+								<option value="firefox">firefox（支持ECH）</option>
+								<option value="safari">safari</option>
+								<option value="ios">ios</option>
+								<option value="android">android</option>
+								<option value="edge">edge</option>
+								<option value="360">360</option>
+								<option value="qq">qq</option>
+								<option value="random">random</option>
+								<option value="randomized">randomized</option>
+							</select>
+						</div>
+					</div>
+
+					<div class="checkbox-row compact-checkbox-grid">
+						<div class="form-group" id="skipVerifyGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="skipVerify" title="Xray v26.1.31+版本 不支持跳过TLS证书验证功能"
+										onchange="handleSkipVerifyChange(event)">
+									<label for="skipVerify" class="checkbox-label"
+										title="Xray v26.1.31+版本 不支持跳过TLS证书验证功能">跳过证书验证</label>
+								</div>
+							</div>
+						</div>
+
+						<div class="form-group" id="randomPathGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="randomPath" title="随机伪装路径(自慰功能)"
+										onchange="markModified('config')">
+									<label for="randomPath" class="checkbox-label" title="随机伪装路径(自慰功能)">随机伪装路径</label>
+								</div>
+							</div>
+						</div>
+
+						<div class="form-group" id="enable0RTTGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="enable0RTT" title="启用0-RTT(小白勿用)"
+										onchange="markModified('config')">
+									<label for="enable0RTT" class="checkbox-label"
+										title="启用0-RTT(小白勿用)">启用0-RTT(ed=2560)</label>
+								</div>
+							</div>
+						</div>
+
+						<div class="form-group" id="tlsFragmentGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="tlsFragmentShadowrocket"
+										title="Shadowrocket(小火箭)专用的TLS分片功能"
+										onchange="handleTLSFragmentChange('Shadowrocket'); markModified('config')">
+									<label for="tlsFragmentShadowrocket" class="checkbox-label"
+										title="Shadowrocket(小火箭)专用的TLS分片功能">启用分片(Shadowrocket)</label>
+								</div>
+							</div>
+						</div>
+
+						<div class="form-group" id="tlsFragmentHappGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="tlsFragmentHapp" title="Happ客户端专用的TLS分片功能"
+										onchange="handleTLSFragmentChange('Happ'); markModified('config')">
+									<label for="tlsFragmentHapp" class="checkbox-label"
+										title="Happ客户端专用的TLS分片功能">启用分片(Happ)</label>
+								</div>
+							</div>
+						</div>
+					</div>
+
+					<div class="module-footer">
+						<div class="btn-group">
+							<button type="button" class="btn btn-secondary" onclick="cancelEdit('config')" disabled
+								id="cancelConfigBtn">取消</button>
+							<button type="button" class="btn btn-primary" onclick="saveConfig()" disabled
+								id="saveConfigBtn">保存</button>
+						</div>
+					</div>
+				</div>
+			</div>
+<div class="module collapsed advanced-module mode-always-visible" id="echModule" style="display: none;">
+				<div class="module-title" onclick="toggleModule(this)">
+					🔐 Encrypted Client Hello
+					<svg class="collapse-icon" viewBox="0 0 24 24">
+						<path d="M7 10l5 5 5-5z" />
+					</svg>
+				</div>
+				<div class="module-content">
+					<div class="form-group">
+						<label>ECH 设置</label>
+						<div class="input-wrapper">
+							<div class="checkbox-group">
+								<input type="checkbox" id="enableECH"
+									title="启用ECH可以避免域名阻断-1现象！&#10;&#10;支持版本&#10;v2rayN v7.17.0+&#10;v2rayNG v2.0.0+&#10;Clash.Meta(Mihomo)&#10;Singbox"
+									onchange="handleECHEnableChange()">
+								<label for="enableECH" class="checkbox-label"
+									title="启用ECH可以避免域名阻断-1现象！&#10;&#10;支持版本&#10;v2rayN v7.17.0+&#10;v2rayNG v2.0.0+&#10;Clash.Meta(Mihomo)&#10;Singbox">启用</label>
+							</div>
+						</div>
+					</div>
+
+					<div class="form-group" id="echDNSGroup" title="用于获取 EchConfig 的DNS服务"
+						style="display: none; align-items: start;">
+						<label for="echDNSInput" style="padding-top: 10px;">EchConfig DNS服务</label>
+						<div class="ech-picker-box">
+							<input type="text" id="echDNSInput" title="EchConfig DNS服务"
+								placeholder="udp://... 或 https://..." autocomplete="off" spellcheck="false"
+								oninput="onEchDNSInput()" onchange="onEchDNSInput()">
+							<button type="button" class="proxyip-picker-trigger" id="echDNSPresetTrigger"
+								aria-haspopup="listbox" aria-expanded="false" aria-controls="echDNSPresetPanel"
+								title="从常用 DNS 服务中选择">
+								<svg class="proxyip-picker-chev" width="16" height="16" viewBox="0 0 24 24" fill="none"
+									stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+									<polyline points="6 9 12 15 18 9" />
+								</svg>
+							</button>
+							<div class="proxyip-picker-panel" id="echDNSPresetPanel" role="listbox"
+								aria-label="选择 EchConfig DNS 服务"></div>
+						</div>
+						<input type="hidden" id="echDNSValue">
+					</div>
+
+					<div class="form-group" id="echSNIGroup"
+						title="用于解析 EchConfig 的域名，并非ECH伪装域名！CF ECH伪装域名均为 cloudflare-ech.com ！！！"
+						style="display: none; align-items: start;">
+						<label for="echSNIInput" style="padding-top: 10px;">EchConfig 解析域名</label>
+						<div class="ech-picker-box">
+							<input type="text" id="echSNIInput" class="ech-auto-mode" title="EchConfig 解析域名"
+								placeholder="自动获取（使用节点的伪装域名解析 EchConfig）" autocomplete="off"
+								spellcheck="false" oninput="onEchSNIInput()" onchange="onEchSNIChange()">
+							<button type="button" class="proxyip-picker-trigger" id="echSNIPresetTrigger"
+								aria-haspopup="listbox" aria-expanded="false" aria-controls="echSNIPresetPanel"
+								title="从常用 ECH 解析域名中选择">
+								<svg class="proxyip-picker-chev" width="16" height="16" viewBox="0 0 24 24" fill="none"
+									stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+									<polyline points="6 9 12 15 18 9" />
+								</svg>
+							</button>
+							<div class="proxyip-picker-panel" id="echSNIPresetPanel" role="listbox"
+								aria-label="选择 EchConfig 解析域名"></div>
+						</div>
+						<input type="hidden" id="echSNIValue">
+					</div>
+
+					<div class="module-footer">
+						<button type="button" class="btn btn-ech-help" onclick="showECHHelpModal()"
+							title="了解 ECH 的相关信息">
+							💡 为什么需要ECH？ECH又是什么？
+						</button>
+						<div class="btn-group">
+							<button type="button" class="btn btn-secondary" onclick="cancelEdit('ech')" disabled
+								id="cancelEchBtn">取消</button>
+							<button type="button" class="btn btn-primary" onclick="saveEch()" disabled
+								id="saveEchBtn">保存</button>
+						</div>
+					</div>
+				</div>
+			</div>
+<div id="proxyModule" class="module collapsed advanced-module">
+				<div class="module-title" onclick="toggleModule(this)">
+					🌐 Cloudflare CDN 访问设置
+					<svg class="collapse-icon" viewBox="0 0 24 24">
+						<path d="M7 10l5 5 5-5z" />
+					</svg>
+				</div>
+				<div class="module-content">
+
+					<div class="form-group">
+						<label for="proxyMode">反代模式</label>
+						<select id="proxyMode" title="反代模式" onchange="updateProxyMode()">
+							<option value="auto">PROXYIP</option>
+							<option value="other">其他代理</option>
+						</select>
+					</div>
+
+					<div id="proxyIPSection" class="form-group">
+						<div class="form-group">
+							<label for="proxyIP">PROXYIP</label>
+							<div class="input-wrapper">
+								<div class="proxyip-input-box">
+									<input type="text" id="proxyIP" title="PROXYIP" placeholder="proxyip.cmliussss.net"
+										autocomplete="off" spellcheck="false" onchange="processProxyIP()"
+										oninput="processProxyIP()">
+								<button type="button" class="proxyip-picker-trigger" id="proxyIPPresetTrigger"
+									aria-haspopup="listbox" aria-expanded="false" aria-controls="proxyIPPresetPanel"
+									title="从常用 PROXYIP 域名中选择">
+										<svg class="proxyip-picker-chev" width="16" height="16" viewBox="0 0 24 24" fill="none"
+											stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+											<polyline points="6 9 12 15 18 9" />
+										</svg>
+									</button>
+									<div class="proxyip-picker-panel" id="proxyIPPresetPanel" role="listbox"
+										aria-label="选择 PROXYIP 预设">
+										<div class="proxyip-picker-scroll">
+											<div class="proxyip-picker-group">
+												<div class="proxyip-picker-group-label accent">✨ 推荐</div>
+												<button type="button" class="proxyip-picker-item recommended is-selected"
+													role="option" aria-selected="true" data-domain="ProxyIP.CMLiussss.net">
+													<span class="proxyip-picker-flag">🌐</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">全球</span>
+														<span class="proxyip-picker-domain">ProxyIP.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+											</div>
+											<div class="proxyip-picker-group">
+												<div class="proxyip-picker-group-label">亚洲 <span class="proxyip-picker-count">5</span></div>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.HK.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇭🇰</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">香港</span>
+														<span class="proxyip-picker-domain">ProxyIP.HK.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.SG.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇸🇬</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">新加坡</span>
+														<span class="proxyip-picker-domain">ProxyIP.SG.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.JP.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇯🇵</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">日本</span>
+														<span class="proxyip-picker-domain">ProxyIP.JP.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.KR.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇰🇷</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">韩国</span>
+														<span class="proxyip-picker-domain">ProxyIP.KR.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.IN.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇮🇳</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">印度</span>
+														<span class="proxyip-picker-domain">ProxyIP.IN.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+											</div>
+											<div class="proxyip-picker-group">
+												<div class="proxyip-picker-group-label">欧洲 <span class="proxyip-picker-count">10</span></div>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.GB.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇬🇧</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">英国</span>
+														<span class="proxyip-picker-domain">ProxyIP.GB.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.FR.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇫🇷</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">法国</span>
+														<span class="proxyip-picker-domain">ProxyIP.FR.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.DE.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇩🇪</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">德国</span>
+														<span class="proxyip-picker-domain">ProxyIP.DE.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.NL.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇳🇱</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">荷兰</span>
+														<span class="proxyip-picker-domain">ProxyIP.NL.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.SE.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇸🇪</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">瑞典</span>
+														<span class="proxyip-picker-domain">ProxyIP.SE.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.FI.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇫🇮</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">芬兰</span>
+														<span class="proxyip-picker-domain">ProxyIP.FI.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.PL.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇵🇱</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">波兰</span>
+														<span class="proxyip-picker-domain">ProxyIP.PL.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.RU.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇷🇺</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">俄罗斯</span>
+														<span class="proxyip-picker-domain">ProxyIP.RU.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.CH.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇨🇭</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">瑞士</span>
+														<span class="proxyip-picker-domain">ProxyIP.CH.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.LV.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇱🇻</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">拉脱维亚</span>
+														<span class="proxyip-picker-domain">ProxyIP.LV.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+											</div>
+											<div class="proxyip-picker-group">
+												<div class="proxyip-picker-group-label">北美 <span class="proxyip-picker-count">2</span></div>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.US.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇺🇸</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">美国</span>
+														<span class="proxyip-picker-domain">ProxyIP.US.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+												<button type="button" class="proxyip-picker-item" role="option" aria-selected="false"
+													data-domain="ProxyIP.CA.CMLiussss.net">
+													<span class="proxyip-picker-flag">🇨🇦</span>
+													<span class="proxyip-picker-body">
+														<span class="proxyip-picker-name">加拿大</span>
+														<span class="proxyip-picker-domain">ProxyIP.CA.CMLiussss.net</span>
+													</span>
+													<svg class="proxyip-picker-check" width="16" height="16" viewBox="0 0 24 24"
+														fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+														stroke-linejoin="round">
+														<polyline points="20 6 9 17 4 12" />
+													</svg>
+												</button>
+											</div>
+										</div>
+										<div class="proxyip-picker-foot">💡 也可直接在输入框中填写任意 PROXYIP 域名 / IP</div>
+									</div>
+								</div>
+								<div class="checkbox-group">
+									<input type="checkbox" id="autoProxy" title="启用自动获取: 使用默认内置的PROXYIP"
+										onchange="toggleAutoProxy(); markModified('proxy')">
+									<label for="autoProxy" class="checkbox-label"
+										title="启用自动获取: 使用默认内置的PROXYIP">启用自动获取</label>
+								</div>
+							</div>
+						</div>
+					</div>
+
+
+					<div id="otherProxySection" class="hidden-section">
+						<div class="form-group">
+							<label for="proxyProtocol">代理协议</label>
+							<div class="input-wrapper proxy-protocol-wrapper">
+								<select id="proxyProtocol" title="代理协议" onchange="updateProxyProtocol()">
+									<option value="socks5">socks5</option>
+									<option value="http">http</option>
+									<option value="https" id="httpsProxyOption" hidden style="display: none;">https
+									</option>
+									<option value="turn" id="turnProxyOption" hidden style="display: none;">turn
+									</option>
+									<option value="sstp" id="sstpProxyOption" hidden style="display: none;">sstp
+									</option>
+								</select>
+								<span class="proxy-protocol-separator">://</span>
+
+								<div id="socks5ProxyField" class="proxy-address-field">
+									<div class="readonly-wrapper proxy-input-wrapper"
+										onclick="openProxyVerificationModal('socks5')">
+										<input type="text" id="socks5Addr" title="SOCKS5"
+											placeholder="user:password@127.0.0.1:1080" readonly class="subapi-input">
+									</div>
+								</div>
+
+								<div id="httpProxyField" class="proxy-address-field">
+									<div class="readonly-wrapper proxy-input-wrapper"
+										onclick="openProxyVerificationModal('http')">
+										<input type="text" id="httpAddr" title="HTTP"
+											placeholder="user:password@127.0.0.1:8080" readonly class="subapi-input">
+									</div>
+								</div>
+
+								<div id="httpsProxyField" class="proxy-address-field">
+									<div class="readonly-wrapper proxy-input-wrapper"
+										onclick="openProxyVerificationModal('https')">
+										<input type="text" id="httpsAddr" title="HTTPS"
+											placeholder="user:password@127.0.0.1:8443" readonly class="subapi-input">
+									</div>
+								</div>
+
+								<div id="turnProxyField" class="proxy-address-field">
+									<div class="readonly-wrapper proxy-input-wrapper"
+										onclick="openProxyVerificationModal('turn')">
+										<input type="text" id="turnAddr" title="TURN"
+											placeholder="user:password@127.0.0.1:3478" readonly class="subapi-input">
+									</div>
+								</div>
+
+								<div id="sstpProxyField" class="proxy-address-field">
+									<div class="readonly-wrapper proxy-input-wrapper"
+										onclick="openProxyVerificationModal('sstp')">
+										<input type="text" id="sstpAddr" title="SSTP"
+											placeholder="user:password@127.0.0.1:443" readonly class="subapi-input">
+									</div>
+								</div>
+
+								<div class="checkbox-group proxy-global-toggle" id="globalSocks5Group">
+									<input type="checkbox" id="globalSocks5" title="启用全局代理: 将非CFCDN站点的流量也走SOCKS5代理"
+										onchange="markModified('proxy')">
+									<label for="globalSocks5" class="checkbox-label"
+										title="启用全局代理: 将非CFCDN站点的流量也走SOCKS5代理">启用全局代理</label>
+								</div>
+
+								<div class="checkbox-group proxy-global-toggle" id="globalHTTPGroup">
+									<input type="checkbox" id="globalHTTP" title="启用全局代理: 将非CFCDN站点的流量也走HTTP代理"
+										onchange="markModified('proxy')">
+									<label for="globalHTTP" class="checkbox-label"
+										title="启用全局代理: 将非CFCDN站点的流量也走HTTP代理">启用全局代理</label>
+								</div>
+
+								<div class="checkbox-group proxy-global-toggle" id="globalHTTPSGroup">
+									<input type="checkbox" id="globalHTTPS" title="启用全局代理: 将非CFCDN站点的流量也走HTTPS代理"
+										onchange="markModified('proxy')">
+									<label for="globalHTTPS" class="checkbox-label"
+										title="启用全局代理: 将非CFCDN站点的流量也走HTTPS代理">启用全局代理</label>
+								</div>
+
+								<div class="checkbox-group proxy-global-toggle" id="globalTURNGroup">
+									<input type="checkbox" id="globalTURN" title="启用全局代理: 将非CFCDN站点的流量也走TURN代理"
+										onchange="markModified('proxy')">
+									<label for="globalTURN" class="checkbox-label"
+										title="启用全局代理: 将非CFCDN站点的流量也走TURN代理">启用全局代理</label>
+								</div>
+
+								<div class="checkbox-group proxy-global-toggle" id="globalSSTPGroup">
+									<input type="checkbox" id="globalSSTP" title="启用全局代理: 将非CFCDN站点的流量也走SSTP代理"
+										onchange="markModified('proxy')">
+									<label for="globalSSTP" class="checkbox-label"
+										title="启用全局代理: 将非CFCDN站点的流量也走SSTP代理">启用全局代理</label>
+								</div>
+							</div>
+						</div>
+					</div>
+
+					<div class="module-footer">
+						<button type="button" class="btn btn-proxyip-help" onclick="showProxyIPHelpModal()"
+							title="了解 ProxyIP 的相关信息">
+							💡 为什么需要反代？PROXYIP又是什么？
+						</button>
+						<button type="button" class="btn btn-ech-help btn-path-template-config"
+							id="pathTemplateConfigBtn" onclick="showPathTemplateConfigModal()"
+							style="display: none; padding: 10px 16px;" title="配置路径模板">
+							⚙️ 路径模板配置
+						</button>
+						<button type="button" class="btn btn-search-proxy" id="exploreSocks5Btn" hidden
+							onclick="showExploreSocks5Modal()" style="display: none; padding: 10px 16px;"
+							title="从SOCKS5列表中选择可用的代理">
+							🔒 获取更多 SOCKS5
+						</button>
+						<button type="button" class="btn btn-search-proxy" id="exploreHTTPBtn" hidden
+							onclick="showExploreHTTPModal()" style="display: none; padding: 10px 16px;"
+							title="从HTTP列表中选择可用的代理">
+							🌐 获取更多 HTTP
+						</button>
+						<button type="button" class="btn btn-search-proxy" id="exploreHTTPSBtn" hidden
+							onclick="showExploreHTTPSModal()" style="display: none; padding: 10px 16px;"
+							title="从HTTPS列表中选择可用的代理">
+							🌐 获取更多 HTTPS
+						</button>
+						<div class="btn-group">
+							<button type="button" class="btn btn-secondary" onclick="cancelEdit('proxy')" disabled
+								id="cancelProxyBtn">取消</button>
+							<button type="button" class="btn btn-primary" onclick="saveProxy()" disabled
+								id="saveProxyBtn">保存</button>
+						</div>
+					</div>
+				</div>
+			</div>
+<div id="conversionModule" class="module collapsed advanced-module">
+				<div class="module-title" onclick="toggleModule(this)">
+					🔄 订阅转换配置
+					<svg class="collapse-icon" viewBox="0 0 24 24">
+						<path d="M7 10l5 5 5-5z" />
+					</svg>
+				</div>
+				<div class="module-content">
+
+					<div class="form-group">
+						<label for="subAPI">订阅转换后端</label>
+						<div class="readonly-wrapper" onclick="openSubAPIModal()">
+							<input type="text" id="subAPI" title="订阅转换后端" readonly
+								placeholder="https://SUBAPI.cmliussss.net" class="subapi-input">
+						</div>
+					</div>
+
+					<div class="form-group" style="align-items: start;">
+						<label for="subConfigSelect" style="padding-top: 10px;">订阅转换配置文件</label>
+						<div class="input-wrapper" style="flex-direction: column; align-items: stretch;">
+							<select id="subConfigSelect" title="订阅转换配置文件" style="display: none;">
+								<option value="">正在加载...</option>
+							</select>
+							<input type="text" id="subConfigCustomInput" title="自定义订阅转换配置文件URL"
+								placeholder="https://raw.githubusercontent.com/..." onchange="onSubConfigCustomInput()"
+								style="display: none; margin-top: 8px;">
+							<input type="hidden" id="subConfig">
+						</div>
+					</div>
+
+					<div class="checkbox-row compact-checkbox-grid">
+						<div class="form-group" id="emojiGroup">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="emoji" title="在节点名称中匹配并显示 Emoji 旗帜图标"
+										onchange="markModified('convert')">
+									<label for="emoji" class="checkbox-label"
+										title="在节点名称中匹配并显示 Emoji 旗帜图标">Emoji</label>
+								</div>
+							</div>
+						</div>
+						<div class="form-group" id="subListGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="subList" title="仅输出节点信息，不附加规则和策略组"
+										onchange="markModified('convert')">
+									<label for="subList" class="checkbox-label"
+										title="仅输出节点信息，不附加规则和策略组">仅输出节点信息</label>
+								</div>
+							</div>
+						</div>
+						<div class="form-group" id="udpGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="udp" title="启用 UDP" onchange="markModified('convert')">
+									<label for="udp" class="checkbox-label" title="启用 UDP">UDP</label>
+								</div>
+							</div>
+						</div>
+						<div class="form-group" id="xudpGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="xudp" title="启用 XUDP" onchange="markModified('convert')">
+									<label for="xudp" class="checkbox-label" title="启用 XUDP">XUDP</label>
+								</div>
+							</div>
+						</div>
+						<div class="form-group" id="tls13Group" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="tls13" title="开启 TLS 1.3"
+										onchange="markModified('convert')">
+									<label for="tls13" class="checkbox-label" title="开启 TLS 1.3">TLS 1.3</label>
+								</div>
+							</div>
+						</div>
+						<div class="form-group" id="appendTypeGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="appendType" title="插入节点类型"
+										onchange="markModified('convert')">
+									<label for="appendType" class="checkbox-label" title="插入节点类型">插入节点类型</label>
+								</div>
+							</div>
+						</div>
+						<div class="form-group" id="sortGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="sort" title="基础节点排序" onchange="markModified('convert')">
+									<label for="sort" class="checkbox-label" title="基础节点排序">基础节点排序</label>
+								</div>
+							</div>
+						</div>
+						<div class="form-group" id="expandGroup" style="display: none;">
+							<div class="input-wrapper">
+								<div class="checkbox-group">
+									<input type="checkbox" id="expand" title="展开规则全文，输出完整分流规则列表"
+										onchange="markModified('convert')">
+									<label for="expand" class="checkbox-label" title="展开规则全文，输出完整分流规则列表">展开规则全文</label>
+								</div>
+							</div>
+						</div>
+					</div>
+
+					<div class="module-footer">
+						<div class="btn-group">
+							<button type="button" class="btn btn-secondary" onclick="cancelEdit('convert')" disabled
+								id="cancelConvertBtn">取消</button>
+							<button type="button" class="btn btn-primary" onclick="saveConvert()" disabled
+								id="saveConvertBtn">保存</button>
+						</div>
+					</div>
+				</div>
+			</div>
+<div id="notificationsModule" class="module collapsed advanced-module">
+				<div class="module-title" onclick="toggleModule(this)">
+					🔔 消息通知设置
+					<svg class="collapse-icon" viewBox="0 0 24 24">
+						<path d="M7 10l5 5 5-5z" />
+					</svg>
+				</div>
+				<div class="module-content">
+
+					<!-- Telegram Bot 通知设置 -->
+					<div class="form-group notification-row">
+						<label>
+							Telegram Bot 通知设置
+							<div class="checkbox-group">
+								<input type="checkbox" id="telegramEnabled" title="启用TelegramBot通知"
+									onchange="markModified('notification')" disabled>
+								<label for="telegramEnabled" class="checkbox-label">启用</label>
+							</div>
+						</label>
+						<div class="notification-controls">
+							<button type="button" class="btn btn-notification-config"
+								onclick="openTelegramConfigModal()">⚙️参数配置</button>
+							<button type="button" class="btn btn-clear-config"
+								onclick="clearTelegramConfig()">🗑️清除配置</button>
+						</div>
+					</div>
+
+					<!-- Cloudflare 可用请求数统计 -->
+					<div class="form-group notification-row">
+						<label>
+							Cloudflare Workers/Pages 可用请求数统计
+						</label>
+						<div class="notification-controls">
+							<button type="button" class="btn btn-notification-config"
+								onclick="openCloudflareConfigModal()">⚙️参数配置</button>
+							<button type="button" class="btn btn-clear-config"
+								onclick="clearCloudflareConfig()">🗑️清除配置</button>
+						</div>
+					</div>
+
+					<div class="module-footer">
+						<div class="btn-group">
+							<button type="button" class="btn btn-secondary" onclick="cancelEdit('notification')"
+								disabled id="cancelNotificationBtn">取消</button>
+							<button type="button" class="btn btn-primary" onclick="saveNotification()" disabled
+								id="saveNotificationBtn">保存</button>
+						</div>
+					</div>
+				</div>
+			</div>
+<div id="activityModule" class="module collapsed advanced-module">
+				<div class="module-title" onclick="toggleModule(this); loadLogsOnExpand(this)">
+					📋 查看操作日志
+					<svg class="collapse-icon" viewBox="0 0 24 24">
+						<path d="M7 10l5 5 5-5z" />
+					</svg>
+				</div>
+				<div class="module-content">
+					<div id="logsContainer" class="logs-container">
+						<div class="logs-loading">加载中...</div>
+					</div>
+					<div class="logs-footer">
+						<p class="logs-footer-text">因为KV空间有限，所以只保留4MB的操作日志，当日志大小超过该容量会自动清理最老的日志记录。</p>
+						<button type="button" class="btn btn-primary btn-all-logs" onclick="showAllLogs()">全部日志</button>
+					</div>
+				</div>
+			</div></section>
+<section class="workspace-section " id="monitorWorkspace" aria-labelledby="monitorWorkspaceTitle"><div class="workspace-section-heading"><div><p class="workspace-eyebrow">OBSERVABILITY</p><h2 id="monitorWorkspaceTitle">运行概览</h2></div><p>网络连通性与 Cloudflare 请求统计。</p></div><div id="networkModule" class="module network-detail-collapsed">
+				<div class="module-title" onclick="toggleNetworkModule(this)">
+					🌍 当前网络信息
+					<svg class="collapse-icon" viewBox="0 0 24 24" style="transform: rotate(90deg);">
+						<path d="M7 10l5 5 5-5z" />
+					</svg>
+				</div>
+				<div class="module-content">
+					<div class="network-cards-container">
+						<div class="network-card">
+							<div class="network-card-title">
+								<span class="status-indicator" id="status-ipip"></span>
+								<div class="title-text">
+									<div class="title-main">国内测试</div>
+									<div class="title-subtitle">CN-Test</div>
+								</div>
+							</div>
+							<div class="network-info-content">
+								<span id="ipip-ip" class="ip-text">-</span>
+								<div class="location-text">
+									<span id="ipip-country" class="country-text">-</span>
+								</div>
+								<div class="network-tip">· 您访问国内站点所使用的IP</div>
+							</div>
+						</div>
+
+						<div class="network-card">
+							<div class="network-card-title">
+								<span class="status-indicator" id="status-overseas"></span>
+								<div class="title-text">
+									<div class="title-main">国外测试</div>
+									<div class="title-subtitle">漏网之鱼</div>
+								</div>
+							</div>
+							<div class="network-info-content">
+								<span id="overseas-ip" class="ip-text">-</span>
+								<div class="location-text">
+									<span id="overseas-country" class="country-text">-</span>
+								</div>
+								<div class="network-tip">· 您访问没有被封的国外站点所使用的IP</div>
+							</div>
+						</div>
+
+						<div class="network-card">
+							<div class="network-card-title">
+								<span class="status-indicator" id="status-cf"></span>
+								<div class="title-text">
+									<div class="title-main">CloudFlare</div>
+									<div class="title-subtitle" id="cf-subtitle">ProxyIP</div>
+								</div>
+							</div>
+							<div class="network-info-content">
+								<span id="cf-ip" class="ip-text">-</span>
+								<div class="location-text">
+									<span id="cf-country" class="country-text">-</span>
+								</div>
+								<div class="network-tip">· 您访问CFCDN站点所使用的落地IP</div>
+							</div>
+						</div>
+
+						<div class="network-card">
+							<div class="network-card-title">
+								<span class="status-indicator" id="status-twitter"></span>
+								<div class="title-text">
+									<div class="title-main">墙外测试</div>
+									<div class="title-subtitle">!CN-Test</div>
+								</div>
+							</div>
+							<div class="network-info-content">
+								<span id="twitter-ip" class="ip-text">-</span>
+								<div class="location-text">
+									<span id="twitter-country" class="country-text">-</span>
+								</div>
+								<div id="twitter-tip" class="network-tip">· 您访问墙外站点所使用的IP</div>
+							</div>
+						</div>
+					</div>
+					<small style="font-size: 12px; color: #9ca3af; margin-top: 6px; display: block;">💡 <b>国内测试</b>
+						是由您梯子的 <b>分流规则</b> 决定的，<b>国外测试、谷歌</b> 是由您的 <b>优选IP</b> 决定的，而 <b>CF、ChatGPT、推特</b> 是由您的
+						<b>PROXYIP</b> 决定的。</small>
+					<div class="module-content" style="display: none;" id="network-module-content">
+						<!-- 延迟测试卡片 -->
+						<div class="latency-cards" id="latency-cards">
+							<!-- 卡片将通过JavaScript动态生成 -->
+						</div>
+					</div>
+				</div>
+			</div>
+<div class="module cf-usage-module collapsed" id="cfUsageModule">
+				<div class="module-title" onclick="toggleModule(this)">
+					Workers/Pages 请求使用情况
+					<svg class="collapse-icon" viewBox="0 0 24 24">
+						<path d="M7 10l5 5 5-5z" />
+					</svg>
+				</div>
+				<!-- 进度条 -->
+				<div>
+					<div class="cf-progress-bar">
+						<!-- Workers 进度条 (绿色) -->
+						<div class="cf-bar-segment cf-bar-green" id="cfWorkerBar" title="Workers 请求"></div>
+						<!-- Pages 进度条 (蓝色) -->
+						<div class="cf-bar-segment cf-bar-blue" id="cfPagesBar" title="Pages 请求"></div>
+						<!-- 总体百分比文字 (中央) -->
+						<div class="cf-percentage-center" id="cfPercentageCenter">0%</div>
+					</div>
+				</div>
+				<div class="module-content">
+					<div class="cf-usage-wrapper">
+						<!-- 使用统计卡片 -->
+						<div class="cf-stats-card">
+							<div class="cf-stats-grid">
+								<div class="cf-stat-item">
+									<div class="cf-stat-label">Workers 请求</div>
+									<div class="cf-stat-value cf-value-green" id="cfWorkerCount">-</div>
+								</div>
+								<div class="cf-stat-item">
+									<div class="cf-stat-label">Pages 请求</div>
+									<div class="cf-stat-value cf-value-blue" id="cfPagesCount">-</div>
+								</div>
+								<div class="cf-stat-item">
+									<div class="cf-stat-label">日配额</div>
+									<div class="cf-stat-value cf-value-orange" id="cfDailyQuota">100,000</div>
+								</div>
+							</div>
+						</div>
+
+						<!-- 信息提示 -->
+						<div class="cf-info-box">
+							<div class="cf-info-icon">ℹ️</div>
+							<div class="cf-info-text">
+								<strong>每日请求数重置清零：</strong><br><span id="countdown" class="cf-highlight"><span
+										class="countdown-text">距离重置还有</span> <span class="countdown-numbers"
+										id="countdownHours">00</span><span class="countdown-text">小时</span><span
+										class="countdown-numbers" id="countdownMinutes">00</span><span
+										class="countdown-text">分</span><span class="countdown-numbers"
+										id="countdownSeconds">00</span><span
+										class="countdown-text">秒</span></span>，<br>北京时间 (UTC+8) <strong
+									class="cf-highlight">8:00</strong>重置，<br>今日使用情况总计：<strong class="cf-highlight"
+									id="cfTotalDisplay">-</strong>。
+							</div>
+						</div>
+					</div>
+				</div>
+			</div></section></main>
+
+		</div>
+	</div>
+
+	<!-- 二维码弹窗 -->
+	<div class="modal-overlay" id="qrcodeModal" onclick="closeQRCode(event)">
+		<div class="modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeQRCode()">×</button>
+			<div id="qrcodeContainer" class="qrcode-container"></div>
+			<button type="button" class="btn btn-primary btn-close-modal" onclick="closeQRCode()">关闭</button>
+		</div>
+	</div>
+
+	<!-- 版本信息气泡 -->
+	<div class="modal-overlay" id="versionInfoModal" onclick="closeVersionInfoModal(event)">
+		<div class="modal version-info-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeVersionInfoModal()">×</button>
+			<h2 class="version-info-title">🚀 关于 edgetunnel</h2>
+			<div class="version-info-summary state-outdated" id="versionInfoSummary">
+				<p id="latestVersionInfoText" class="version-info-line"><strong>最新版本:</strong> <span
+						id="latestVersionInfoValue">v0</span></p>
+				<p id="currentVersionInfoText" class="version-info-line"><strong>当前版本:</strong> <span
+						id="currentVersionInfoValue">v0</span> <span id="currentVersionStateText"
+						class="version-state-tip is-outdated">需要更新</span></p>
+			</div>
+			<div class="version-info-actions">
+				<button type="button" id="versionCopyBtn" class="btn btn-version-copy"
+					onclick="copyLatestWorkerSourceToClipboard()">📋
+					复制最新Worker.js源码 到剪贴板</button>
+				<button type="button" class="btn btn-version-download" onclick="openLatestPagesZipDownload()">📦
+					下载最新Pages.zip源码 上传部署</button>
+				<button type="button" class="btn btn-version-changelog" id="versionChangelogToggleBtn"
+					onclick="openVersionChangelogModal()">📜 查看更新日志</button>
+				<button type="button" class="btn btn-secondary" onclick="closeVersionInfoModal()">取消</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 更新日志弹窗 -->
+	<div class="modal-overlay" id="versionChangelogModal" onclick="closeVersionChangelogModal(event)">
+		<div class="modal version-changelog-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeVersionChangelogModal()">×</button>
+			<h2 class="version-info-title">📜 更新日志</h2>
+			<div class="version-changelog-wrapper">
+				<div class="version-changelog-content" id="versionChangelogContent">
+					<p class="version-changelog-placeholder">等待加载更新日志...</p>
+				</div>
+			</div>
+			<div class="version-changelog-actions">
+				<button type="button" class="btn btn-secondary" onclick="closeVersionChangelogModal()">关闭</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 跳过证书验证警告弹窗 -->
+	<div class="modal-overlay" id="skipVerifyWarningModal" onclick="closeSkipVerifyWarning(event)">
+		<div class="modal skipverify-warning-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeSkipVerifyWarning()">×</button>
+			<div class="skipverify-header">
+				<div class="skipverify-icon">⚠️</div>
+				<h2 class="skipverify-title">关于 跳过证书验证</h2>
+			</div>
+			<div class="skipverify-content" style="text-align: left;">
+				<p class="skipverify-text"><strong>重要更新：</strong><a
+						href="https://github.com/XTLS/Xray-core/releases/tag/v26.1.31" target="_blank" rel="noopener"
+						class="skipverify-link">Xray-core v26.1.31</a>
+					及后续版本将陆续停止支持"<strong>跳过证书验证</strong>"功能，这是<strong>核心安全策略调整</strong>（<a
+						href="https://github.com/XTLS/Xray-core/commit/2c92339f95fe9aa493b6ae51d3b07017a44c4014"
+						target="_blank" rel="noopener" class="skipverify-link">详情</a>）。</p>
+				<p class="skipverify-text"><strong>影响范围：</strong>如果你的客户端（如 <strong>v2rayN、v2rayNG、Happ</strong> 等）使用的是
+					<strong>Xray 内核</strong>，则开启该功能将导致 <strong class="skipverify-title">内核运行失败</strong>。
+				</p>
+			</div>
+			<div class="skipverify-buttons">
+				<button type="button" class="btn btn-confirm-skip-verify btn-confirm-reset"
+					onclick="confirmSkipVerify()">确认开启</button>
+				<button type="button" class="btn btn-secondary" onclick="closeSkipVerifyWarning()">关闭</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- ALPN 协议协商警告弹窗 -->
+	<div class="modal-overlay" id="alpnWarningModal" onclick="closeALPNWarningModal(event)">
+		<div class="modal alpn-warning-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeALPNWarningModal()">×</button>
+			<div class="alpn-header">
+				<div class="alpn-icon">⚠️</div>
+				<h2 class="alpn-title">关于 ALPN 协议协商</h2>
+			</div>
+			<div class="alpn-content" style="text-align: left;">
+				<p class="alpn-text">您当前选择的 ALPN 选项为「<span id="alpnPendingLabel"></span>」。ALPN
+					用于显式指定节点所使用的应用层协议优先级，属于<strong>高级配置项</strong>。</p>
+				<p class="alpn-text">
+					设置不当可能导致节点与您的客户端或网络环境不兼容，<strong>最坏情况下节点将无法建立连接</strong>。如果您不确定该选项的含义与影响，建议保持默认的「客户端自动协商」，由客户端自行完成协议协商。
+				</p>
+			</div>
+			<div class="alpn-buttons">
+				<button type="button" class="btn btn-confirm-alpn btn-confirm-reset"
+					onclick="confirmALPNSelection()">我知道风险，继续使用</button>
+				<button type="button" class="btn btn-alpn-safe" onclick="keepAutoALPN()">使用「客户端自动协商」</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- ECH×指纹冲突弹窗 -->
+	<div class="modal-overlay" id="echConflictModal" onclick="closeECHConflictModal(event)">
+		<div class="modal ech-conflict-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeECHConflictModal()">×</button>
+			<div class="ech-header">
+				<div class="ech-icon">⚠️</div>
+				<h2 class="ech-title">ECH 与浏览器指纹冲突</h2>
+			</div>
+			<div class="ech-content" style="text-align: left;">
+				<p class="ech-text">您已开启 ECH，但当前选择的浏览器指纹「<span id="echConflictFingerprint"></span>」不支持 ECH。</p>
+				<p class="ech-text">ECH（Encrypted ClientHello）仅在 <strong>chrome / firefox</strong>
+					指纹下生效。请选择处理方式：切换到支持的浏览器指纹以保留 ECH，或关闭 ECH。</p>
+			</div>
+			<div class="ech-buttons">
+				<button type="button" class="btn btn-ech-option btn-ech-chrome"
+					onclick="resolveECHConflict('chrome')">使用 chrome 指纹并开启 ECH</button>
+				<button type="button" class="btn btn-ech-option btn-ech-firefox"
+					onclick="resolveECHConflict('firefox')">使用 firefox 指纹并开启 ECH</button>
+				<button type="button" class="btn btn-ech-option btn-ech-disable"
+					onclick="resolveECHConflict('disable')">关闭 ECH</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 重置配置确认弹窗 -->
+	<div class="modal-overlay" id="resetModal" onclick="closeResetModal(event)">
+		<div class="modal" onclick="event.stopPropagation()">
+			<h2 class="reset-modal-title">⚠️ 重置配置</h2>
+			<p class="reset-modal-description">重置配置将会初始化所有设置，包括订阅生成、节点信息、反代配置等。此操作不可撤销，请谨慎操作。</p>
+			<p class="reset-modal-confirm">确定是否完全重置配置？</p>
+			<div class="reset-modal-buttons">
+				<button type="button" class="btn btn-primary btn-confirm-reset" onclick="confirmReset()">确定重置</button>
+				<button type="button" class="btn btn-secondary" onclick="closeResetModal()">取消重置</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 清除Telegram配置确认弹窗 -->
+	<div class="modal-overlay" id="clearTelegramModal" onclick="closeClearTelegramModal(event)">
+		<div class="modal" onclick="event.stopPropagation()">
+			<h2 class="reset-modal-title">⚠️ 清除 Telegram 配置</h2>
+			<p class="reset-modal-description">清除 Telegram Bot 通知配置后，将无法继续接收 Telegram 消息通知。此操作不可撤销，请谨慎操作。</p>
+			<p class="reset-modal-confirm">确定是否清除 Telegram 通知配置？</p>
+			<div class="reset-modal-buttons">
+				<button type="button" class="btn btn-primary btn-confirm-reset"
+					onclick="confirmClearTelegramConfig()">确定清除</button>
+				<button type="button" class="btn btn-secondary" onclick="closeClearTelegramModal()">取消</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 清除Cloudflare配置确认弹窗 -->
+	<div class="modal-overlay" id="clearCloudflareModal" onclick="closeClearCloudflareModal(event)">
+		<div class="modal" onclick="event.stopPropagation()">
+			<h2 class="reset-modal-title">⚠️ 清除 Cloudflare 配置</h2>
+			<p class="reset-modal-description">清除 Cloudflare 配置后，将无法继续统计 Workers/Pages 的请求数。此操作不可撤销，请谨慎操作。</p>
+			<p class="reset-modal-confirm">确定是否清除 Cloudflare 通知配置？</p>
+			<div class="reset-modal-buttons">
+				<button type="button" class="btn btn-primary btn-confirm-reset"
+					onclick="confirmClearCloudflareConfig()">确定清除</button>
+				<button type="button" class="btn btn-secondary" onclick="closeClearCloudflareModal()">取消</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 日志查看弹窗 -->
+	<div class="modal-overlay" id="logsModal">
+		<div class="modal logs-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeLogsModal()">×</button>
+			<h2 class="logs-modal-title">📋 所有操作日志</h2>
+			<div id="allLogsContainer" class="logs-all-container"></div>
+			<button type="button" class="btn btn-primary btn-close-modal" onclick="closeLogsModal()">关闭</button>
+		</div>
+	</div>
+
+	<!-- 订阅转换后端设置弹窗 -->
+	<div class="modal-overlay" id="subAPIModal">
+		<div class="modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeSubAPIModal()">×</button>
+			<h2 class="subapi-modal-title">⚙️ 订阅转换后端</h2>
+			<div class="form-group subapi-form-group">
+				<label>订阅转换后端</label>
+				<select id="subAPISelect" onchange="handleSubAPISelectChange()">
+					<option value="">-- 加载中，请稍候 --</option>
+				</select>
+			</div>
+			<div class="form-group subapi-form-group" id="customSubAPIInputGroup" style="display: none;">
+				<label>自定义后端地址</label>
+				<input type="text" id="testSubAPIInput" placeholder="输入订阅转换后端地址">
+			</div>
+			<div id="subAPIStatus" class="subapi-status"></div>
+			<div class="subapi-buttons">
+				<button type="button" class="btn btn-primary btn-test-api" onclick="testSubAPI()">可用性验证</button>
+				<button type="button" class="btn btn-primary btn-confirm-api" id="subAPIConfirmBtn"
+					onclick="confirmSubAPI()" disabled>确定</button>
+				<button type="button" class="btn btn-secondary btn-cancel-api" onclick="closeSubAPIModal()">取消</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- TelegramBot 通知设置弹窗 -->
+	<div class="modal-overlay" id="telegramConfigModal">
+		<div class="modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeTelegramConfigModal()">×</button>
+			<h2 class="subapi-modal-title">🤖 TelegramBot 通知参数配置</h2>
+			<div class="form-group subapi-form-group">
+				<label>Bot Token</label>
+				<input type="text" id="telegramBotToken" placeholder="输入Telegram Bot Token">
+			</div>
+			<div class="form-group subapi-form-group">
+				<label>Chat ID</label>
+				<input type="text" id="telegramChatID" placeholder="输入Chat ID">
+			</div>
+			<div id="telegramStatus" class="subapi-status"></div>
+			<div class="subapi-buttons">
+				<button type="button" class="btn btn-primary btn-test-api" onclick="testTelegramConfig()">可用性验证</button>
+				<button type="button" class="btn btn-primary btn-confirm-api" id="telegramConfirmBtn"
+					onclick="confirmTelegramConfig()" disabled>保存</button>
+				<button type="button" class="btn btn-secondary btn-cancel-api"
+					onclick="closeTelegramConfigModal()">取消</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- Cloudflare 通知设置弹窗 -->
+	<div class="modal-overlay" id="cloudflareConfigModal">
+		<div class="modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeCloudflareConfigModal()">×</button>
+			<h2 class="subapi-modal-title">☁️ Workers/Pages 可用请求数统计</h2>
+
+			<!-- 请求方案选择 -->
+			<div class="form-group subapi-form-group">
+				<label>请选择统计方案</label>
+				<select id="cloudflareAuthMethod" title="请求统计方案" onchange="updateCloudflareAuthMethod()">
+					<option id="usageapiOption" value="usageapi">UsageAPI（支持多账号统计）</option>
+					<option value="accountid">Account ID + API Token</option>
+					<option value="email">Email + Global API Key</option>
+				</select>
+			</div>
+
+			<!-- Email + Global API Key 方案 -->
+			<div id="cloudflareEmailSection">
+				<div class="form-group subapi-form-group">
+					<label>Email</label>
+					<input type="text" id="cloudflareEmail" placeholder="输入Cloudflare账户邮箱">
+				</div>
+				<div class="form-group subapi-form-group">
+					<label>Global API Key</label>
+					<input type="password" id="cloudflareGlobalAPIKey" placeholder="输入Global API Key">
+				</div>
+			</div>
+
+			<!-- Account ID + API Token 方案 -->
+			<div id="cloudflareAccountIDSection" class="hidden-section">
+				<div class="form-group subapi-form-group">
+					<label>Account ID</label>
+					<input type="text" id="cloudflareAccountID" placeholder="输入Account ID">
+				</div>
+				<div class="form-group subapi-form-group">
+					<label>API Token</label>
+					<input type="password" id="cloudflareAPIToken" placeholder="输入API Token">
+					<small style="font-size: 12px; color: #9ca3af; margin-top: 6px; display: block;">💡 API令牌权限 开启
+						"Account Analytics > Read" 权限即可</small>
+				</div>
+			</div>
+
+			<!-- UsageAPI 方案 -->
+			<div id="cloudflareUsageAPISection" class="hidden-section">
+				<div class="form-group subapi-form-group">
+					<label>UsageAPI地址</label>
+					<input type="text" id="cloudflareUsageAPI"
+						placeholder="https://usagepanel.pages.dev/usage.json?token=4941477918857b30d8234ac19441ebb2">
+					<small style="font-size: 12px; color: #9ca3af; margin-top: 6px; display: block;">💡 支持多账号汇总，可通过部署 <a
+							href="https://github.com/cmliu/CF-Workers-UsagePanel" target="_blank" rel="noopener"
+							style="color: #3b82f6; text-decoration: none;">UsagePanel</a> 项目获取 UsageAPI 地址</small>
+				</div>
+			</div>
+
+			<!-- 验证状态提示 -->
+			<div id="cloudflareStatus" class="subapi-status"></div>
+
+			<!-- 按钮组 -->
+			<div class="subapi-buttons">
+				<button type="button" class="btn btn-primary btn-test-api"
+					onclick="testCloudflareConfig()">可用性验证</button>
+				<button type="button" class="btn btn-primary btn-confirm-api" id="cloudflareConfirmBtn"
+					onclick="confirmCloudflareConfig()" disabled>保存</button>
+				<button type="button" class="btn btn-secondary btn-cancel-api"
+					onclick="closeCloudflareConfigModal()">取消</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 在线优选全屏模块 -->
+	<div class="modal-overlay" id="onlineOptimizeModal">
+		<div class="online-optimize-fullscreen" onclick="event.stopPropagation()">
+			<button type="button" class="online-optimize-fallback-close" title="关闭" aria-label="关闭"
+				onclick="closeOnlineOptimizeModal()">×</button>
+			<iframe id="onlineOptimizeFrame" class="online-optimize-frame" title="在线优选"></iframe>
+		</div>
+	</div>
+
+	<!-- 开始优选 - 优选方式选择弹窗 -->
+	<div class="modal-overlay" id="optimizeStartModal" onclick="closeOptimizeStartModal(event)">
+		<div class="modal optimize-start-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeOptimizeStartModal()" aria-label="关闭">×</button>
+			<h2 class="optimize-start-title">🚀 开始优选</h2>
+			<p class="optimize-start-subtitle">请选择一种优选方式</p>
+			<div class="optimize-start-cards">
+				<button type="button" class="optimize-start-card optimize-card-online" onclick="chooseOnlineOptimize()">
+					<span class="optimize-card-icon">🌐</span>
+					<span class="optimize-card-title">在线优选IP<span class="optimize-card-badge">推荐</span></span>
+					<span class="optimize-card-desc">通过浏览器实时进行在线优选，兼容性高，有浏览器就能进行</span>
+					<span class="optimize-card-tag tag-pro">✅ 优点：无需安装，即开即用</span>
+					<span class="optimize-card-tag tag-con">⚠️ 缺点：易受运营商阻断，阻断时无法使用</span>
+				</button>
+				<button type="button" class="optimize-start-card optimize-card-domain"
+					onclick="chooseOnlineDomainOptimize()">
+					<span class="optimize-card-icon">🛰️</span>
+					<span class="optimize-card-title">在线优选域名<span
+							class="optimize-card-badge optimize-card-badge-orange">稳定</span></span>
+					<span class="optimize-card-desc">访问官方在线优选域名站点，直接使用现成的优选结果，无需自己操作</span>
+					<span class="optimize-card-tag tag-pro">✅ 优点：开箱即用，一劳永逸</span>
+					<span class="optimize-card-tag tag-con">⚠️ 缺点：更换网络运营商环境后需重新优选</span>
+				</button>
+				<button type="button" class="optimize-start-card optimize-card-local" onclick="chooseLocalOptimize()">
+					<span class="optimize-card-icon">💻</span>
+					<span class="optimize-card-title">本地优选IP</span>
+					<span class="optimize-card-desc">下载客户端在本地设备上运行，灵活多变，功能性更多</span>
+					<span class="optimize-card-tag tag-pro">✅ 优点：灵活多变，功能丰富</span>
+					<span class="optimize-card-tag tag-con">⚠️ 缺点：需下载客户端，在本地设备上运行</span>
+				</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 本地优选 - CF 优选工具目录弹窗 -->
+	<div class="modal-overlay" id="localOptimizeModal" onclick="closeLocalOptimizeModal(event)">
+		<div class="modal local-optimize-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeLocalOptimizeModal()" aria-label="关闭">×</button>
+			<h2 class="local-optimize-title">💻 本地优选工具</h2>
+			<p class="local-optimize-subtitle">选择一款工具，点击「前往 GitHub」即可在新窗口查看与下载</p>
+			<div class="local-ui-filter" id="localUiFilter">
+				<button type="button" class="local-ui-filter-btn is-active" data-ui="all"
+					onclick="setLocalUiFilter('all')">全部</button>
+				<button type="button" class="local-ui-filter-btn" data-ui="webui" onclick="setLocalUiFilter('webui')">🌐
+					网页界面</button>
+				<button type="button" class="local-ui-filter-btn" data-ui="gui" onclick="setLocalUiFilter('gui')">🖥️
+					图形界面</button>
+				<button type="button" class="local-ui-filter-btn" data-ui="cli" onclick="setLocalUiFilter('cli')">⌨️
+					命令行CLI</button>
+			</div>
+			<div id="localOptimizeToolList" class="local-optimize-tools"><!-- 动态渲染 --></div>
+			<div class="local-optimize-footer">欢迎开源优选项目投稿</div>
+		</div>
+	</div>
+
+
+	<template id="onlineOptimizeTemplate">
+		<!doctype html>
+		<html lang="zh-CN">
+
+		<head>
+			<meta charset="utf-8">
+			<meta name="viewport" content="width=device-width, initial-scale=1">
+			<title>BestCF</title>
+			<link rel="stylesheet" href="https://edt-glass-ui.pages.dev/assets/admin/optimizer.b2eb37ceca8c8d4e.css" crossorigin="anonymous" integrity="sha384-dfXVCKaaoQn9vD+du9uewu6fdZUY32H2QT/qLC7A3ccecC4dJ1sdlYGota+F6B43" data-edt-optimizer-asset onload="this.dataset.edtLoaded='true'" onerror="this.dataset.edtLoadFailed='true'">
+		</head>
+
+		<body>
+			<div class="boot-loading" id="bootLoading" role="status" aria-live="polite">
+				<div class="boot-loading-card">
+					<div class="boot-loading-brand">BestCF</div>
+					<div class="boot-loading-status" id="bootLoadingStatus">正在检测网络环境…</div>
+					<div class="boot-loading-track" aria-hidden="true">
+						<div class="boot-loading-bar" id="bootLoadingBar"></div>
+					</div>
+				</div>
+			</div>
+
+			<main class="shell">
+				<header class="topbar">
+					<div class="brand">
+						<div class="brand-mark" aria-hidden="true">
+							<svg class="icon" viewBox="0 0 24 24">
+								<path d="M12 3v18"></path>
+								<path d="M3 12h18"></path>
+								<path d="M5.6 5.6c4.5 3.8 8.3 3.8 12.8 0"></path>
+								<path d="M5.6 18.4c4.5-3.8 8.3-3.8 12.8 0"></path>
+								<circle cx="12" cy="12" r="9"></circle>
+							</svg>
+						</div>
+						<div>
+							<h1>BestCF</h1>
+							<small>在线优选</small>
+						</div>
+					</div>
+				</header>
+
+				<div class="layout">
+					<div class="stack">
+						<section class="network-panel" aria-label="网络环境">
+							<div class="network-grid">
+								<article class="network-item" id="ipv4Card">
+									<div class="network-kind">IPv4</div>
+									<div class="network-copy">
+										<strong class="network-address" id="ipv4Value">检测中</strong>
+										<span class="network-note">识别线路</span>
+									</div>
+									<span class="tag idle" id="ipv4Tag">等待</span>
+								</article>
+
+								<article class="network-item" id="ipv6Card">
+									<div class="network-kind">IPv6</div>
+									<div class="network-copy">
+										<strong class="network-address" id="ipv6Value">检测中</strong>
+										<span class="network-note">识别线路</span>
+									</div>
+									<span class="tag idle" id="ipv6Tag">等待</span>
+								</article>
+							</div>
+						</section>
+					</div>
+
+					<div class="stack">
+						<section class="panel" aria-labelledby="inputTitle">
+							<div class="panel-head">
+								<h2 class="panel-title" id="inputTitle">待选列表</h2>
+							</div>
+							<div class="panel-body">
+								<div class="control-row">
+									<div class="field">
+										<label for="librarySelect">IP库</label>
+										<select class="select" id="librarySelect" disabled></select>
+									</div>
+									<button class="btn secondary" id="importBtn" type="button" disabled>
+										<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+											<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+											<path d="M7 10l5 5 5-5"></path>
+											<path d="M12 15V3"></path>
+										</svg>
+										IP库导入
+									</button>
+									<button class="btn" id="latencyBtn" type="button" disabled>
+										<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+											<path d="M5 12h4l3-7 3 14 3-7h1"></path>
+										</svg>
+										优选延迟
+									</button>
+								</div>
+
+								<details class="settings-block advanced-settings">
+									<summary class="advanced-settings-summary">
+										<span class="advanced-settings-copy">
+											<span class="advanced-settings-title">高级设置</span>
+											<span class="advanced-settings-meta">待测数量、超时、并发、端口</span>
+										</span>
+										<svg class="advanced-settings-chevron" viewBox="0 0 24 24" aria-hidden="true">
+											<path d="M6 9l6 6 6-6"></path>
+										</svg>
+									</summary>
+									<div class="advanced-settings-body">
+										<div class="form-grid compact">
+											<div class="field">
+												<label for="limitInput">待测IP数</label>
+												<input class="input" id="limitInput" type="number" min="1" max="4096"
+													step="1" value="512">
+											</div>
+											<div class="field">
+												<label for="timeoutInput">超时时间 ms</label>
+												<input class="input" id="timeoutInput" type="number" min="100"
+													max="10000" step="50" value="500">
+											</div>
+											<div class="field">
+												<label for="threadsInput">并发线程</label>
+												<input class="input" id="threadsInput" type="number" min="1" max="32"
+													step="1" value="16">
+											</div>
+											<div class="field">
+												<div class="label-row">
+													<label for="portInput">优选端口</label>
+													<span class="help-tip" tabindex="0" role="img" aria-label="端口说明"
+														data-tip="端口为 0 时，随机设置 443、2053、2083、2087、2096、8443 端口。">!</span>
+												</div>
+												<input class="input" id="portInput" type="number" min="0" max="65535"
+													step="1" value="0">
+											</div>
+										</div>
+									</div>
+								</details>
+
+								<div class="editor">
+									<div class="editor-bar">
+										<span class="editor-count" id="lineCount">0 行</span>
+										<button class="icon-btn" id="clearBtn" type="button" title="清空列表"
+											aria-label="清空列表">
+											<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+												<path d="M3 6h18"></path>
+												<path d="M8 6V4h8v2"></path>
+												<path d="M19 6l-1 14H6L5 6"></path>
+												<path d="M10 11v5"></path>
+												<path d="M14 11v5"></path>
+											</svg>
+										</button>
+									</div>
+									<div class="editor-body">
+										<div class="line-gutter" id="lineGutter" aria-hidden="true">
+											<pre id="lineNumbers">1</pre>
+										</div>
+										<div class="textarea-wrap">
+											<div class="line-shades" id="lineShades" aria-hidden="true">
+												<div class="shade-line"></div>
+											</div>
+											<textarea id="ipInput" spellcheck="false"
+												placeholder="IP格式:&#10;1.0.0.0:443&#10;[2606:4700::0]:443&#10;&#10;CIDR格式:&#10;103.22.200.0/22&#10;2606:4700::/32&#10;&#10;IP区间:&#10;162.159.152.0-162.159.153.255&#10;2606:4700::1-2606:4700::9999"></textarea>
+										</div>
+									</div>
+								</div>
+
+								<div class="progress">
+									<div class="progress-meta">
+										<span class="tiny muted" id="latencyStatus">等待网络检测</span>
+										<span class="tiny muted" id="progressText">0 / 0</span>
+									</div>
+									<div class="progress-line" aria-hidden="true">
+										<div class="progress-bar" id="latencyProgress"></div>
+									</div>
+								</div>
+							</div>
+						</section>
+
+						<section class="panel" aria-labelledby="resultTitle">
+							<div class="panel-head">
+								<h2 class="panel-title" id="resultTitle">优选结果</h2>
+								<span class="tag idle" id="resultCount">0 个可用</span>
+							</div>
+							<div class="result-wrap">
+								<table>
+									<thead>
+										<tr>
+											<th class="selection-cell"><input id="selectAllHeader" type="checkbox"
+													title="全选" aria-label="全选"></th>
+											<th style="width: 24%"><button class="sort-header" type="button"
+													data-sort="address">优选IP <span class="sort-mark"
+														data-sort-mark="address"></span></button></th>
+											<th class="filterable-header" style="width: 11%"><button class="sort-header"
+													type="button" data-sort="ipType"><span class="filter-header-label"
+														role="button" tabindex="0" data-filter-key="ipType">IP类型</span>
+													<span class="sort-mark" data-sort-mark="ipType"></span></button>
+											</th>
+											<th class="filterable-header" style="width: 14%"><button class="sort-header"
+													type="button" data-sort="type"><span class="filter-header-label"
+														role="button" tabindex="0" data-filter-key="type">优选类型</span>
+													<span class="sort-mark" data-sort-mark="type"></span></button></th>
+											<th class="filterable-header" style="width: 13%"><button class="sort-header"
+													type="button" data-sort="country"><span class="filter-header-label"
+														role="button" tabindex="0" data-filter-key="country">国家地区</span>
+													<span class="sort-mark" data-sort-mark="country"></span></button>
+											</th>
+											<th class="filterable-header" style="width: 10%"><button class="sort-header"
+													type="button" data-sort="colo"><span class="filter-header-label"
+														role="button" tabindex="0" data-filter-key="colo">数据中心</span>
+													<span class="sort-mark" data-sort-mark="colo"></span></button></th>
+											<th style="width: 13%"><button class="sort-header" type="button"
+													data-sort="latency">延迟(ms) <span class="sort-mark"
+														data-sort-mark="latency"></span></button></th>
+											<th style="width: 15%"><button class="sort-header" type="button"
+													data-sort="speed">速度(Mbps) <span class="sort-mark"
+														data-sort-mark="speed"></span></button></th>
+										</tr>
+									</thead>
+									<tbody id="resultBody">
+										<tr>
+											<td class="empty" colspan="8">暂无结果</td>
+										</tr>
+									</tbody>
+								</table>
+							</div>
+							<div class="result-actions">
+								<div class="result-actions-group">
+									<button class="btn secondary" id="invertSelectBtn" type="button">反选</button>
+									<button class="btn secondary" id="clearSelectBtn" type="button">重置</button>
+								</div>
+								<div class="result-actions-group">
+									<span class="tiny muted selection-status" id="selectionStatus">已选 0 个</span>
+									<button class="btn success" id="saveSelectedBtn" type="button" disabled>保存</button>
+									<button class="btn secondary" id="closeBestCFBtn" type="button">关闭</button>
+								</div>
+							</div>
+						</section>
+					</div>
+				</div>
+
+				<p class="bestcf-credit">
+					© BestCF · 在线优选得以实现，离不开巨人的肩膀。感谢 <a href="https://t.me/Six00NotLao" target="_blank"
+						rel="noopener noreferrer">@600不是佬</a>、@ktff、@Lfreea、<a href="https://hidoha.net" target="_blank"
+						rel="noopener noreferrer">HiDNS</a> 的探索与贡献。
+				</p>
+			</main>
+
+			<div class="network-warning-overlay" id="networkWarningOverlay" role="dialog" aria-modal="true"
+				aria-labelledby="networkWarningTitle">
+				<div class="network-warning-modal" id="networkWarningModal">
+					<div class="network-warning-body">
+						<div class="network-warning-heading" id="networkWarningHeading">红牌警告</div>
+						<div class="network-warning-title" id="networkWarningTitle">检测到当前网络出口不是 CN 直连</div>
+						<div class="network-warning-message" id="networkWarningMessage"></div>
+						<div class="network-warning-summary" id="networkWarningSummary"></div>
+						<details class="network-warning-details" id="networkWarningDetails" hidden>
+							<summary>查看详细响应内容</summary>
+							<pre class="network-warning-json" id="networkWarningJson"></pre>
+						</details>
+					</div>
+					<div class="network-warning-actions">
+						<button class="btn btn-local-warning" id="networkWarningLocalBtn" type="button">本地优选</button>
+						<button class="btn" id="networkWarningConfirmBtn" type="button">确定</button>
+					</div>
+				</div>
+			</div>
+
+			<script data-cfasync="false" defer src="https://edt-glass-ui.pages.dev/assets/admin/optimizer.bdddd7fca723bbf3.js" crossorigin="anonymous" integrity="sha384-poISw7TFDMLBmvYJ4qAtLLMsb9HOpCZEgDPfTAuQOZ0fpv1VtuPZex7n5O/pU80J" data-edt-optimizer-asset onload="this.dataset.edtLoaded='true'" onerror="this.dataset.edtLoadFailed='true'"></script>
+		</body>
+
+		</html>
+
+	</template>
+
+	<!-- API优选模态框 -->
+	<div class="modal-overlay" id="apiOptimizeModal">
+		<div class="modal api-optimize-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeAPIOptimizeModal()">×</button>
+			<h2 class="api-optimize-modal-title">🔌 订阅接口</h2>
+
+			<!-- API URL 输入 -->
+			<div class="api-form-group">
+				<div class="api-form-row-item" style="grid-template-columns: auto 1fr;">
+					<label>API URL:</label>
+					<input type="text" id="apiOptimizeURL" placeholder="请输入 优选API地址 或 需要汇聚的订阅地址"
+						title="请输入 优选API地址 或 需要汇聚的订阅地址" oninput="autoConvertGitHubURL(); autoDetectPortFromURL()">
+				</div>
+			</div>
+
+			<!-- 默认端口输入 和 将优选作为PROXYIP勾选框 -->
+			<div class="api-form-group">
+				<div class="api-form-row-dual">
+					<div class="api-form-row-item">
+						<label>默认端口:</label>
+						<input type="number" id="apiOptimizePort" value="443" min="1" max="65535" placeholder="1-65535"
+							title="默认端口(1-65535)">
+					</div>
+					<div class="api-form-row-item checkbox-item">
+						<input type="checkbox" id="useProxyIPCheckbox">
+						<label for="useProxyIPCheckbox" class="checkbox-label">将优选作为PROXYIP</label>
+					</div>
+				</div>
+			</div>
+
+			<!-- 结果显示区域 -->
+			<div class="api-results-container">
+				<label class="api-results-label">接口结果:</label>
+				<div class="line-editor" id="apiResultsEditor">
+					<div class="gutter" aria-hidden="true">
+						<pre>1</pre>
+					</div>
+					<div class="editor-area">
+						<div class="line-shades" aria-hidden="true">
+							<div class="shade-line"></div>
+						</div>
+						<textarea id="apiOptimizeResults" title="API接口结果" placeholder="接口返回结果将显示在这里，每行一个地址"
+							readonly></textarea>
+					</div>
+				</div>
+			</div>
+
+			<!-- 按钮组 -->
+			<div class="api-buttons">
+				<button type="button" class="btn btn-verify-api" id="btnVerifyAPI"
+					onclick="verifyAPIOptimize()">可用性验证</button>
+				<button type="button" class="btn btn-append-api" id="btnAppendAPI" onclick="appendAPIToCustom()"
+					disabled>追加API</button>
+				<button type="button" class="btn btn-append-results" id="btnAppendResults"
+					onclick="appendResultsToCustom()" disabled>追加结果</button>
+				<button type="button" class="btn btn-close-api" onclick="closeAPIOptimizeModal()">关闭</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 链式代理模态框 -->
+	<div class="modal-overlay" id="chainProxyModal">
+		<div class="modal api-optimize-modal chain-proxy-modal">
+			<h2 class="api-optimize-modal-title">🔗 添加链式代理节点</h2>
+
+			<div class="api-form-group chain-proxy-form">
+				<div class="api-form-row-item">
+					<label for="chainProxyNodeName">节点名称:</label>
+					<input type="text" id="chainProxyNodeName" title="节点名称" placeholder="链式代理">
+				</div>
+
+				<div class="api-form-row-item">
+					<label for="chainProxyHost">优选域名/IP:</label>
+					<div class="chain-proxy-preferred-wrapper">
+						<input type="text" id="chainProxyHost" title="优选域名/IP" placeholder="当前网页域名"
+							onpaste="handleChainProxyHostPaste(event)" onchange="sanitizeChainProxyHostInput()">
+						<span class="proxy-protocol-separator">:</span>
+						<input type="text" id="chainProxyPort" title="优选端口 1~65535，可留空" inputmode="numeric"
+							placeholder="可选" oninput="normalizeChainProxyPortInput()">
+					</div>
+				</div>
+			</div>
+
+			<div class="chain-source-header">
+				<div class="chain-source-label" id="chainSourceLabel">代理来源</div>
+				<div class="chain-source-switch" role="tablist" aria-labelledby="chainSourceLabel">
+					<button type="button" class="chain-source-option is-active" id="chainSourceManualBtn" role="tab"
+						aria-selected="true" aria-controls="chainManualPanel" onclick="setChainProxySource('manual')"
+						title="手动填写自己的代理地址，验证通过后再添加">
+						<span class="chain-source-option-title">✍️ 自己填写</span>
+						<span class="chain-source-option-desc">支持 socks5 / http / https / turn / sstp</span>
+					</button>
+					<button type="button" class="chain-source-option" id="chainSourceLibraryBtn" role="tab"
+						aria-selected="false" aria-controls="chainLibPanel"
+						onclick="setChainProxySource('library', { adoptManualProtocol: true })"
+						title="从公开代理库中选择已通过可用性验证的代理，选中即可添加">
+						<span class="chain-source-option-title">🎁 CM代理池</span>
+						<span class="chain-source-option-desc">已验可用 · 选中即添加</span>
+					</button>
+				</div>
+			</div>
+
+			<div class="chain-lib-panel" id="chainLibPanel" role="tabpanel" aria-labelledby="chainSourceLibraryBtn"
+				hidden>
+				<div class="chain-lib-filter-row">
+					<div class="chain-lib-protocols" id="chainLibProtocols" role="group" aria-label="公开代理协议">
+						<button type="button" class="chain-lib-protocol is-active" data-protocol="socks5"
+							onclick="setChainLibProtocol('socks5')">socks5</button>
+						<button type="button" class="chain-lib-protocol" data-protocol="http"
+							onclick="setChainLibProtocol('http')">http</button>
+						<button type="button" class="chain-lib-protocol" data-protocol="https"
+							onclick="setChainLibProtocol('https')">https</button>
+					</div>
+					<button type="button" class="chain-lib-refresh" id="chainLibRefreshBtn"
+						onclick="refreshChainLibList()">↻ 刷新列表</button>
+				</div>
+
+				<div class="api-form-row-item chain-lib-field">
+					<label for="chainLibRegionSelect">目标地区:</label>
+					<select id="chainLibRegionSelect" title="选择代理所在地区，选后自动测速" onchange="onChainLibRegionChange()">
+						<option value="">正在加载...</option>
+					</select>
+				</div>
+
+				<div class="api-form-row-item chain-lib-field">
+					<label for="chainLibProxySelect">选择代理:</label>
+					<select id="chainLibProxySelect" title="可用代理按延迟排序，灰色为不可用" onchange="onChainLibProxySelectChange()">
+						<option value="">请先选择地区</option>
+					</select>
+				</div>
+
+				<div class="chain-lib-meta" id="chainLibMeta"></div>
+
+				<div class="chain-lib-map-card" id="chainLibMapCard" hidden>
+					<div id="proxy-map-chain" class="proxy-map-container"></div>
+					<div class="chain-lib-map-badge" id="chainLibMapBadge">选择代理后显示落地位置</div>
+				</div>
+
+				<div class="chain-lib-empty" id="chainLibEmpty" role="status"></div>
+			</div>
+
+			<div class="chain-manual-panel" id="chainManualPanel" role="tabpanel"
+				aria-labelledby="chainSourceManualBtn">
+				<div class="api-form-group">
+					<div class="api-form-row-item chain-proxy-protocol-row">
+						<label for="chainProxyProtocol">链式代理:</label>
+						<div class="chain-proxy-input-wrapper">
+							<select id="chainProxyProtocol" title="链式代理协议" onchange="resetChainProxyValidation()">
+								<option value="socks5">socks5</option>
+								<option value="http">http</option>
+								<option value="https">https</option>
+								<option value="turn">turn</option>
+								<option value="sstp">sstp</option>
+							</select>
+							<span class="proxy-protocol-separator">://</span>
+							<input type="text" id="chainProxyAddress" title="链式代理地址"
+								placeholder="user:pass@127.0.0.1:1080"
+								oninput="sanitizeChainProxyAddressInput(); updateChainProxyVerifyState()"
+								onchange="sanitizeChainProxyAddressInput(); updateChainProxyVerifyState()">
+						</div>
+					</div>
+				</div>
+			</div>
+
+			<div id="chainProxyStatus" class="chain-proxy-status"></div>
+
+			<div class="api-buttons chain-proxy-buttons">
+				<button type="button" class="btn btn-verify-api" id="btnVerifyChainProxy"
+					onclick="verifyChainProxyAvailability()" disabled>可用性验证</button>
+				<button type="button" class="btn btn-chain-add" id="btnAddChainProxy" onclick="addChainProxyNode()"
+					disabled>添加</button>
+				<button type="button" class="btn btn-close-api" onclick="closeChainProxyModal()">取消</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 代理验证模态框 -->
+	<div class="modal-overlay" id="proxyVerificationModal">
+		<div class="modal" id="proxyVerificationContent" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeProxyVerificationModal()">×</button>
+
+			<h2 id="proxyVerificationTitle"
+				style="margin-bottom: 20px; font-size: 18px; font-weight: 600; text-align: center;"></h2>
+
+			<div class="form-group" style="margin-bottom: 20px;">
+				<label id="proxyVerificationLabel" for="proxyVerificationInput"
+					style="display: block; margin-bottom: 10px; font-weight: 600;"></label>
+				<input type="text" id="proxyVerificationInput" title="代理地址"
+					style="width: 100%; padding: 12px; border: 2px solid #e5e7eb; border-radius: 8px; font-size: 14px;">
+			</div>
+
+			<div id="proxyVerificationStatus"
+				style="margin-bottom: 20px; padding: 12px; border-radius: 8px; display: none; font-size: 14px;">
+			</div>
+
+			<div class="api-buttons" style="gap: 10px; justify-content: space-between;">
+				<button type="button" class="btn btn-verify-api" onclick="verifyProxyAvailability()">
+					可用性验证
+				</button>
+				<button type="button" class="btn btn-append-api" id="proxyConfirmBtn" onclick="confirmProxyAddress()"
+					style="opacity: 0.5;" disabled>
+					确定
+				</button>
+				<button type="button" class="btn btn-close-api" onclick="closeProxyVerificationModal()">
+					取消
+				</button>
+			</div>
+			<!-- 用于移动端布局的占位符 -->
+			<div class="btn-append-results" style="display: none;"></div>
+		</div>
+	</div>
+	</div>
+
+	<!-- Snippet.js 生成弹窗 -->
+	<div class="modal-overlay" id="uuidSnippetModal">
+		<div class="modal" onclick="event.stopPropagation()">
+			<h2 id="uuidSnippetTitle">💎 生成专属 Snippet.js 源码</h2>
+			<div class="form-group uuid-snippet-stage" id="uuidSnippetStage" style="margin-bottom: 0;">
+				<textarea id="uuidSnippetTextarea" title="生成专属 Snippet.js 源码" readonly spellcheck="false"></textarea>
+				<div id="uuidSnippetDisplay" aria-hidden="true">
+					<div class="uuid-snippet-display-grid"></div>
+					<div class="uuid-snippet-display-scanline"></div>
+					<div class="uuid-snippet-display-rings">
+						<span></span>
+						<span></span>
+						<span></span>
+					</div>
+					<div class="uuid-snippet-display-pulse"></div>
+					<div class="uuid-snippet-display-center">
+						<div class="uuid-snippet-display-core">
+							<span></span>
+							<span></span>
+							<span></span>
+						</div>
+						<div class="uuid-snippet-display-beam"></div>
+						<pre id="uuidSnippetPreview">Initializing secure renderer...</pre>
+					</div>
+				</div>
+			</div>
+			<div class="uuid-snippet-buttons">
+				<button type="button" class="btn btn-uuid-copy" id="uuidSnippetCopyBtn" onclick="copyUUIDSnippetCode()"
+					data-phase="boot" disabled><span class="uuid-copy-btn-label"
+						id="uuidSnippetCopyBtnLabel">等待源码混淆重组</span></button>
+				<button type="button" class="btn btn-uuid-close" onclick="closeUUIDSnippetModal()">关闭</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- ProxyIP 帮助科普弹窗 -->
+	<div class="modal-overlay" id="proxyIPHelpModal" onclick="closeProxyIPHelpModal(event)">
+		<div class="modal proxyip-help-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeProxyIPHelpModal()">×</button>
+
+			<!-- 小白说明 -->
+			<div id="proxyIPHelpSimple" style="display: block;">
+				<div class="api-docs">
+					<h2 class="section-title">🤔 为什么需要反代模式？PROXYIP又是什么？</h2>
+
+					<div class="simple-explanation proxyip-simple-guide">
+						<div class="proxyip-route-card direct">
+							<div class="proxyip-route-head">
+								<div>
+									<div class="proxyip-route-title">场景一：访问非 Cloudflare CDN 站点</div>
+									<div class="proxyip-route-desc">例如：油管、谷歌。Worker 可以直接访问，不需要先找 PROXYIP。</div>
+								</div>
+								<div class="proxyip-route-badge">实际落地IP 由 优选域名/IP 决定</div>
+							</div>
+
+							<div class="proxyip-route-flow">
+								<div class="proxyip-route-node entry">
+									<div class="proxyip-logo-row" aria-hidden="true">
+										<svg class="proxyip-logo proxyip-logo-ip" viewBox="0 0 48 48" focusable="false">
+											<rect x="5" y="8" width="38" height="32" rx="8" fill="#2563eb" />
+											<path d="M14 18h20M14 30h20M24 14c-3 4-3 16 0 20M24 14c3 4 3 16 0 20"
+												fill="none" stroke="#bfdbfe" stroke-width="2" stroke-linecap="round" />
+											<circle cx="24" cy="24" r="12" fill="none" stroke="#fff" stroke-width="2" />
+										</svg>
+									</div>
+									<div class="proxyip-route-node-title">优选域名/IP</div>
+									<small>你连到 Cloudflare 的入口</small>
+								</div>
+								<div class="proxyip-route-arrow">→</div>
+								<div class="proxyip-route-node worker">
+									<div class="proxyip-logo-row" aria-hidden="true">
+										<svg class="proxyip-logo proxyip-logo-cloudflare" viewBox="0 0 64 40"
+											focusable="false">
+											<path fill="#f6821f"
+												d="M46.2 16.8C44.8 9.5 38.4 4 30.8 4c-6 0-11.2 3.4-13.9 8.5C9.7 13 4 19 4 26.3c0 1.3.2 2.6.6 3.8h40.8c4.9 0 8.8-4 8.8-8.9 0-4.6-3.5-8.4-8-8.4Z" />
+											<path fill="#faae40"
+												d="M55.2 30.1c2.9-1.5 4.8-4.5 4.8-8 0-4.8-3.7-8.8-8.4-9.1C49.9 7.8 46.2 3.7 41.4 1.7c2 2.4 3.2 5.5 3.2 8.8 0 2.1-.5 4.1-1.3 5.9h2.1c4.9 0 8.8 4 8.8 8.9 0 1.7-.5 3.4-1.4 4.8h2.4Z" />
+										</svg>
+									</div>
+									<div class="proxyip-route-node-title">Cloudflare Worker</div>
+									<small>就近机房处理请求</small>
+								</div>
+								<div class="proxyip-route-arrow">→</div>
+								<div class="proxyip-route-node target">
+									<div class="proxyip-logo-row" aria-hidden="true">
+										<svg class="proxyip-logo" viewBox="0 0 48 48" focusable="false">
+											<rect x="4" y="11" width="40" height="26" rx="7" fill="#ff0000" />
+											<path d="M21 18.5 32 24l-11 5.5v-11Z" fill="#fff" />
+										</svg>
+										<svg class="proxyip-logo" viewBox="0 0 48 48" focusable="false">
+											<path fill="#FFC107"
+												d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.7-.4-3.9Z" />
+											<path fill="#FF3D00"
+												d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7Z" />
+											<path fill="#4CAF50"
+												d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44Z" />
+											<path fill="#1976D2"
+												d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.7-.4-3.9Z" />
+										</svg>
+									</div>
+									<div class="proxyip-route-node-title">油管 / 谷歌</div>
+									<small>非 Cloudflare CDN 站点</small>
+								</div>
+							</div>
+
+							<div class="proxyip-seen-by">
+								<strong>落地 IP：</strong>
+								由优选 IP 指向的 Cloudflare 机房决定。比如优选到新加坡 CF，目标站看到的通常就是新加坡附近的 CF 出口。
+							</div>
+						</div>
+
+						<div class="proxyip-route-card proxy">
+							<div class="proxyip-route-head">
+								<div>
+									<div class="proxyip-route-title">场景二：访问 Cloudflare CDN 站点</div>
+									<div class="proxyip-route-desc">
+										例如：推特、ChatGPT。根据 <a
+											href="https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/"
+											target="_blank" rel="noopener" class="proxyip-doc-link">TCP Sockets
+											官方文档</a>，Worker 不能直接访问 Cloudflare 自己，所以需要跳板。
+									</div>
+								</div>
+								<div class="proxyip-route-badge">实际落地IP 由 PROXYIP/代理 决定</div>
+							</div>
+
+							<div class="proxyip-route-flow four-step">
+								<div class="proxyip-route-node entry">
+									<div class="proxyip-logo-row" aria-hidden="true">
+										<svg class="proxyip-logo proxyip-logo-ip" viewBox="0 0 48 48" focusable="false">
+											<rect x="5" y="8" width="38" height="32" rx="8" fill="#2563eb" />
+											<path d="M14 18h20M14 30h20M24 14c-3 4-3 16 0 20M24 14c3 4 3 16 0 20"
+												fill="none" stroke="#bfdbfe" stroke-width="2" stroke-linecap="round" />
+											<circle cx="24" cy="24" r="12" fill="none" stroke="#fff" stroke-width="2" />
+										</svg>
+									</div>
+									<div class="proxyip-route-node-title">优选域名/IP</div>
+									<small>只负责把你带到 Worker</small>
+								</div>
+								<div class="proxyip-route-arrow">→</div>
+								<div class="proxyip-route-node worker">
+									<div class="proxyip-logo-row" aria-hidden="true">
+										<svg class="proxyip-logo proxyip-logo-cloudflare" viewBox="0 0 64 40"
+											focusable="false">
+											<path fill="#f6821f"
+												d="M46.2 16.8C44.8 9.5 38.4 4 30.8 4c-6 0-11.2 3.4-13.9 8.5C9.7 13 4 19 4 26.3c0 1.3.2 2.6.6 3.8h40.8c4.9 0 8.8-4 8.8-8.9 0-4.6-3.5-8.4-8-8.4Z" />
+											<path fill="#faae40"
+												d="M55.2 30.1c2.9-1.5 4.8-4.5 4.8-8 0-4.8-3.7-8.8-8.4-9.1C49.9 7.8 46.2 3.7 41.4 1.7c2 2.4 3.2 5.5 3.2 8.8 0 2.1-.5 4.1-1.3 5.9h2.1c4.9 0 8.8 4 8.8 8.9 0 1.7-.5 3.4-1.4 4.8h2.4Z" />
+										</svg>
+									</div>
+									<div class="proxyip-route-node-title">Cloudflare Worker</div>
+									<small>发现目标也在 Cloudflare</small>
+								</div>
+								<div class="proxyip-route-arrow">→</div>
+								<div class="proxyip-route-node proxy-node">
+									<div class="proxyip-logo-row" aria-hidden="true">
+										<svg class="proxyip-logo proxyip-logo-proxy" viewBox="0 0 48 48"
+											focusable="false">
+											<rect x="7" y="8" width="34" height="28" rx="7" fill="#7c3aed" />
+											<path d="M16 18h16M16 25h16M18 36v4M30 36v4M14 40h20" fill="none"
+												stroke="#fff" stroke-width="3" stroke-linecap="round" />
+											<circle cx="16" cy="25" r="1.8" fill="#ddd6fe" />
+											<circle cx="32" cy="25" r="1.8" fill="#ddd6fe" />
+										</svg>
+									</div>
+									<div class="proxyip-route-node-title">PROXYIP / 其他代理</div>
+									<small>外部跳板，帮 Worker 继续访问</small>
+								</div>
+								<div class="proxyip-route-arrow">→</div>
+								<div class="proxyip-route-node target">
+									<div class="proxyip-logo-row" aria-hidden="true">
+										<svg class="proxyip-logo" viewBox="0 0 48 48" focusable="false">
+											<circle cx="24" cy="24" r="21" fill="#111827" />
+											<path fill="#fff"
+												d="M28.7 21.8 39.6 9h-5.1l-8.1 9.5L19.9 9H8.6l11.5 16.8L8.4 39h5.1l9-10.5 7.2 10.5h11.1L28.7 21.8Zm-3.2 3.7-1.1-1.6-9.1-12.8h2.3l7.7 10.9 1.1 1.6 9.7 13.4h-2.3l-8.3-11.5Z" />
+										</svg>
+										<svg class="proxyip-logo" viewBox="0 0 48 48" focusable="false">
+											<circle cx="24" cy="24" r="21" fill="#10a37f" />
+											<g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round"
+												stroke-linejoin="round">
+												<path d="M24 11.5 34.8 17.7v12.6L24 36.5l-10.8-6.2V17.7L24 11.5Z" />
+												<path d="M24 11.5v9.2l7.9 4.6" />
+												<path d="m34.8 17.7-7.9 4.6v9.2" />
+												<path d="m34.8 30.3-7.9-4.6-7.9 4.6" />
+												<path d="m13.2 30.3 7.9-4.6v-9.2" />
+												<path d="m13.2 17.7 7.9 4.6 7.9-4.6" />
+											</g>
+										</svg>
+									</div>
+									<div class="proxyip-route-node-title">推特 / ChatGPT</div>
+									<small>Cloudflare CDN 站点</small>
+								</div>
+							</div>
+
+							<div class="proxyip-seen-by">
+								<strong>落地 IP：</strong>
+								由 PROXYIP/其他代理 决定。目标站看到的是跳板服务器在访问，不是优选 IP。
+							</div>
+						</div>
+
+						<div class="proxyip-note">
+							反代模式 使用 其他代理 且开启「全局代理」后，非Cloudflare站点也会走 其他代理，落地 IP 会跟着代理变化。
+						</div>
+					</div>
+				</div>
+			</div>
+
+			<button type="button" class="btn btn-primary btn-close-modal" onclick="closeProxyIPHelpModal()"
+				style="margin-top: 20px;">关闭</button>
+		</div>
+	</div>
+
+	<!-- ECH 帮助模态框 -->
+	<div class="modal-overlay" id="echHelpModal" onclick="closeECHHelpModal(event)">
+		<div class="modal ech-help-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeECHHelpModal()">×</button>
+
+			<!-- 选项卡 -->
+			<div class="ech-tabs">
+				<button class="ech-tab active" onclick="switchECHTab(0)">什么是ECH？</button>
+				<button class="ech-tab" onclick="switchECHTab(1)">如何使用？</button>
+				<button class="ech-tab" onclick="switchECHTab(2)">如何确认 ECH 是否已经生效？</button>
+			</div>
+
+			<!-- 选项卡内容 -->
+			<div class="ech-tab-content">
+				<div class="ech-tab-pane active" id="echTab0">
+					<div class="api-docs">
+						<h2 class="section-title">🔐 什么是 ECH？</h2>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							<strong>ECH（Encrypted Client Hello，加密客户端问候）</strong> 是 TLS 的一项新特性，用来
+							<strong>将原本会明文暴露的域名信息一起加密</strong>。
+						</p>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							如果你希望了解更完整、偏技术细节的说明，可以参考 Cloudflare 官方博客：<br>
+							👉 <a href="https://blog.cloudflare.com/zh-cn/announcing-encrypted-client-hello/"
+								target="_blank" rel="noopener"
+								style="color: var(--primary-color); text-decoration: none;">https://blog.cloudflare.com/zh-cn/announcing-encrypted-client-hello/</a>
+						</p>
+
+						<h3 style="color: var(--text-primary); margin: 24px 0 16px;">📖 背景说明</h3>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							当我们使用 <strong>WS + TLS</strong> 的节点进行代理时：
+						</p>
+
+						<ul style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 8px; color: var(--text-secondary);">✅ 实际通信内容已经被 TLS 加密，GFW
+								<strong>无法看到你访问的具体内容</strong>
+							</li>
+							<li style="color: var(--text-secondary);">❌ 但在 TLS 握手阶段，仍然会暴露一个关键信息：<strong>SNI</strong>
+							</li>
+						</ul>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							<strong>SNI 就是节点的伪装域名（HOST）</strong>
+						</p>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							也就是说：
+						</p>
+
+						<div class="code-block"
+							style="background: #fff3cd; color: #856404; border-left-color: #ffc107;">
+							GFW 虽然不知道你在访问什么，但知道你在"扶墙"，并且知道你连接的是哪个域名。
+						</div>
+
+						<h3 style="color: var(--text-primary); margin: 24px 0 16px;">⚠️ 会带来什么问题？</h3>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							这就是为什么在以下场景中经常出现异常情况：
+						</p>
+
+						<ul style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 8px; color: var(--text-secondary);">❌ v2rayN 批量测试真链接延迟</li>
+							<li style="color: var(--text-secondary);">❌ Clash 策略组自动选择节点</li>
+						</ul>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							表现通常为：
+						</p>
+
+						<div class="code-block"
+							style="background: #f8d7da; color: #721c24; border-left-color: #dc3545;">
+							所有节点瞬间 -1，全部无法使用
+						</div>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							其原因并不是节点真的失效，而是 <strong>运营商 / GFW 通过阻断节点域名的访问来干扰代理连接</strong>。<br>
+							由于这种阻断大多是自动化策略，容易误判，因此 <strong>过一段时间节点又可能恢复正常</strong>，反复循环。
+						</p>
+
+						<h3 style="color: var(--text-primary); margin: 24px 0 16px;">💡 ECH 的作用</h3>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							ECH 的核心作用是：
+						</p>
+
+						<div class="code-block"
+							style="background: #d1ecf1; color: #0c5460; border-left-color: #17a2b8;">
+							将 SNI（也就是节点域名）加密
+						</div>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							启用 ECH 后：
+						</p>
+
+						<ul style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 8px; color: var(--text-secondary);">✅ GFW
+								<strong>无法获取真实的节点域名</strong>
+							</li>
+							<li style="color: var(--text-secondary);">✅ 外部观察到的域名将统一显示为：<code
+									style="background: #e9ecef; padding: 2px 4px; border-radius: 3px;">cloudflare-ech.com</code>
+							</li>
+						</ul>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							这从源头上 <strong>阻断了通过域名精准封锁节点的手段</strong>。
+						</p>
+
+						<h3 style="color: var(--text-primary); margin: 24px 0 16px;">🤔 ECH 会不会被封？</h3>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							理论上，GFW 只需 <strong>直接阻断 <code>cloudflare-ech.com</code></strong> 即可。
+						</p>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							但这样会：
+						</p>
+
+						<ul style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 8px; color: var(--text-secondary);">❌ 误伤大量正常使用 ECH 的网站和服务</li>
+							<li style="color: var(--text-secondary);">❌ 带来较高的封锁成本和副作用</li>
+						</ul>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							因此，<strong>ECH 能持续多久，取决于 GFW 的取舍与策略</strong>，至少在目前阶段仍然非常有效。
+						</p>
+					</div>
+				</div>
+
+				<div class="ech-tab-pane" id="echTab1">
+					<div class="api-docs">
+						<h2 class="section-title">🚀 如何使用 ECH？</h2>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							使用 ECH 非常简单，只需要 <strong>ECH 设置</strong> 为 <strong>开启</strong> 后更新订阅即可。
+						</p>
+
+						<h3 style="color: var(--text-primary); margin: 24px 0 16px;">📱 支持 ECH 的客户端</h3>
+
+						<h4 style="color: var(--text-primary); margin: 20px 0 12px;">Windows：</h4>
+						<ul style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 8px; color: var(--text-secondary);">
+								<strong>v2rayN ≥ v7.17.0</strong><br>
+								<a href="https://github.com/2dust/v2rayN/releases" target="_blank" rel="noopener"
+									style="color: var(--primary-color); text-decoration: none;">https://github.com/2dust/v2rayN/releases</a>
+							</li>
+						</ul>
+
+						<h4 style="color: var(--text-primary); margin: 20px 0 12px;">Android：</h4>
+						<ul style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 8px; color: var(--text-secondary);">
+								<strong>v2rayNG ≥ v2.0.0</strong><br>
+								<a href="https://github.com/2dust/v2rayNG/releases" target="_blank" rel="noopener"
+									style="color: var(--primary-color); text-decoration: none;">https://github.com/2dust/v2rayNG/releases</a>
+							</li>
+						</ul>
+
+						<h4 style="color: var(--text-primary); margin: 20px 0 12px;">Clash.Meta（mihomo 内核）：</h4>
+						<ul style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 8px; color: var(--text-secondary);">
+								所有使用 <strong>clash.meta / mihomo 内核</strong> 的客户端均支持 ECH
+							</li>
+							<li style="color: var(--text-secondary);">
+								⚠️ <strong>需要 DNS 配合使用</strong>
+							</li>
+						</ul>
+
+						<h3 style="color: var(--text-primary); margin: 24px 0 16px;">⚠️ Clash 用户注意事项</h3>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							当前订阅配置中已 <strong>内置 ECH 所需的 DNS 设置</strong>。
+						</p>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							如果出现以下情况：
+						</p>
+
+						<ul style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 8px; color: var(--text-secondary);">✅ 已开启 ECH</li>
+							<li style="margin-bottom: 8px; color: var(--text-secondary);">✅ 已更新订阅</li>
+							<li style="color: var(--text-secondary);">❌ ECH 节点仍然无法使用</li>
+						</ul>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							请检查：
+						</p>
+
+						<div class="code-block"
+							style="background: #fff3cd; color: #856404; border-left-color: #ffc107;">
+							是否在更新订阅时覆盖了原有的 DNS 配置
+						</div>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							建议：<strong>不要覆盖订阅中自带的 DNS 设置</strong>
+						</p>
+					</div>
+				</div>
+
+				<div class="ech-tab-pane" id="echTab2">
+					<div class="api-docs">
+						<h2 class="section-title">🔍 如何确认 ECH 是否已经生效？</h2>
+
+						<p style="margin-bottom: 16px; line-height: 1.8; color: var(--text-secondary);">
+							可以通过一个 <strong>简单且直观的方法</strong> 来验证 ECH 是否正常工作。
+						</p>
+
+						<h3 style="color: var(--text-primary); margin: 24px 0 16px;">📋 验证步骤</h3>
+
+						<ol style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 12px; color: var(--text-secondary);">打开节点的 <strong>「⚙️
+									详细配置信息」</strong></li>
+							<li style="margin-bottom: 12px; color: var(--text-secondary);">在 <strong>HOST</strong>
+								中手动填写一个 <strong>你当前项目的已被墙的域名</strong>，例如： <code
+									style="background: #e9ecef; padding: 2px 4px; border-radius: 3px;">*.workers.dev</code>
+							</li>
+							<li style="margin-bottom: 12px; color: var(--text-secondary);">保存配置后 <strong>重新更新订阅</strong>
+							</li>
+							<li style="color: var(--text-secondary);">在节点列表中查找：
+								<ul style="margin: 8px 0 0 20px; padding-left: 0;">
+									<li style="margin-bottom: 4px;">- HOST 为 <code
+											style="background: #e9ecef; padding: 2px 4px; border-radius: 3px;">*.workers.dev</code>
+										的节点</li>
+									<li>- 并尝试连接该节点</li>
+								</ul>
+							</li>
+						</ol>
+
+						<h3 style="color: var(--text-primary); margin: 24px 0 16px;">✅ 如何判断结果？</h3>
+
+						<ul style="margin: 12px 0 16px; padding-left: 20px; line-height: 1.8;">
+							<li style="margin-bottom: 12px; color: var(--text-secondary);">
+								<strong style="color: #28a745;">✅ 如果节点可以正常连接使用</strong><br>
+								说明 <strong>ECH 已成功生效</strong>，真实被墙的域名已被隐藏，对外仅显示为 <code
+									style="background: #e9ecef; padding: 2px 4px; border-radius: 3px;">cloudflare-ech.com</code>
+							</li>
+							<li style="color: var(--text-secondary);">
+								<strong style="color: #dc3545;">❌ 如果节点无法连接</strong><br>
+								说明 ECH 未生效，或客户端版本、DNS 配置存在问题
+							</li>
+						</ul>
+					</div>
+				</div>
+			</div>
+
+			<button type="button" class="btn btn-primary btn-close-modal" onclick="closeECHHelpModal()"
+				style="margin-top: 20px;">关闭</button>
+		</div>
+	</div>
+
+	<!-- 订阅鉴权与 UUID 说明弹窗 -->
+	<div class="modal-overlay" id="authTokenHelpModal" onclick="closeAuthTokenHelpModal(event)">
+		<div class="modal auth-help-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeAuthTokenHelpModal()">×</button>
+			<h2 id="authTokenHelpTitle" class="auth-help-title"></h2>
+			<div class="api-docs">
+				<!-- TOKEN 说明 -->
+				<div id="authTokenTokenSection">
+					<div class="auth-logic-flow">
+						<div class="logic-node node-vars">ADMIN + KEY</div>
+						<div class="logic-arrow">→</div>
+						<div class="logic-node node-uuid">UUID</div>
+						<div class="logic-arrow">→</div>
+						<div class="logic-node node-token active-token">订阅TOKEN</div>
+					</div>
+
+					<div class="auth-help-card">
+						<span class="card-tag tag-auto">方式 1：动态关联</span>
+						<h4>♻️ 修改项目变量</h4>
+						<p>修改变量 <b>ADMIN</b> 或 <b>KEY</b> 的值，系统将动态生成 UUID 并自动同步生成新的 订阅TOKEN。</p>
+					</div>
+
+					<div class="auth-help-card">
+						<span class="card-tag tag-manual">方式 2：手动固定</span>
+						<h4>📌 直接赋值 UUID</h4>
+						<p>设定变量 <b>UUID</b>。系统将跳过动态生成，直接以此 UUID 生成对应的 订阅TOKEN。</p>
+					</div>
+
+					<div class="auth-help-tip">
+						<strong>⚠️ 重要提示：</strong>一旦手动为变量 <b>UUID</b> 赋值，TOKEN 将进入“固定模式”，不再随 ADMIN/KEY 的变化而自动更新。
+					</div>
+				</div>
+
+				<!-- UUID 说明 -->
+				<div id="authTokenUUIDSection" style="display: none;">
+					<div class="auth-logic-flow">
+						<div class="logic-node node-vars">ADMIN + KEY</div>
+						<div class="logic-arrow">→</div>
+						<div class="logic-node node-uuid active-uuid">UUID</div>
+						<div class="logic-arrow">→</div>
+						<div class="logic-node node-token dimmed">订阅TOKEN</div>
+					</div>
+
+					<div class="auth-help-card">
+						<span class="card-tag tag-auto">方式 1：动态关联</span>
+						<h4>♻️ 修改项目变量</h4>
+						<p>修改变量 <b>ADMIN</b> 或 <b>KEY</b> 的值，系统将会根据算法动态生成新的 UUID。</p>
+					</div>
+
+					<div class="auth-help-card">
+						<span class="card-tag tag-manual">方式 2：手动固定</span>
+						<h4>📌 直接赋值 UUID</h4>
+						<p>设定符合<b>UUIDv4标准</b>的变量 <b>UUID</b>，可将 UUID 强制锁定为您指定的值。</p>
+					</div>
+
+					<div class="auth-help-tip">
+						<strong>⚠️ 重要提示：</strong>一旦手动指定 <b>UUID</b> 变量，其值将不再随 ADMIN/KEY 的改动而发生变化。
+					</div>
+				</div>
+
+				<!-- 自定义优选 填写说明 -->
+				<div id="authTokenCustomIPsSection" style="display: none;">
+					<div class="auth-help-summary auth-help-summary-warning">
+						<strong>提示：</strong>一行写一条，地址后可加 <b>#备注</b>。优选IPv6 写成 <b>[2606:4700::]:2053</b>，优选域名/IP 端口不写默认
+						<b>443</b>。
+					</div>
+
+					<div class="auth-help-section-title" style="margin-top: 20px;">📚 优选节点 案例</div>
+					<div class="auth-example-list">
+						<div class="auth-example-item">
+							<h4>优选域名 / IP</h4>
+							<pre>www.visa.cn#优选域名
+104.24.0.232:8443#优选IPv4
+[2606:4700::]:2053#优选IPv6</pre>
+						</div>
+						<div class="auth-example-item">
+							<h4>优选域名 / IP API</h4>
+							<pre>https://raw.githubusercontent.com/cmliu/WorkerVless2sub/main/addressesapi.txt#优选IP_API</pre>
+						</div>
+						<div class="auth-example-item">
+							<h4>优选订阅生成器</h4>
+							<pre>sub://sub.cmliussss.net#CM优选订阅</pre>
+						</div>
+					</div>
+
+					<div class="auth-help-section-title" style="margin-top: 20px;">🔗 汇聚订阅 案例</div>
+					<div class="auth-example-list">
+						<div class="auth-example-item">
+							<h4>汇聚机场订阅</h4>
+							<pre>https://69yun69.net/auth/register?code=RSuNkt#69云机场</pre>
+						</div>
+						<div class="auth-example-item">
+							<h4>汇聚现成节点</h4>
+							<pre>vless://7b102311-43fd-4e8f-977e-8090623c101d@edt-pages.github.io:443?security=tls&type=ws&host=edt-pages.github.io&path=%2F#edgetunnel</pre>
+						</div>
+					</div>
+				</div>
+			</div>
+			<button type="button" class="btn btn-primary btn-close-modal" onclick="closeAuthTokenHelpModal()"
+				style="margin-top: 20px;">关闭</button>
+		</div>
+	</div>
+
+	<!-- HOSTS 编辑模态框 -->
+	<div class="modal-overlay" id="hostsEditModal">
+		<div class="modal hosts-edit-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeHostsEditModal()">×</button>
+			<h2 class="hosts-edit-modal-title">✏️ 编辑节点 自定义域名 列表</h2>
+
+			<div class="hosts-edit-container">
+				<label class="hosts-edit-label">自定义域名列表:</label>
+				<textarea id="hostsEditTextarea" class="hosts-edit-textarea" placeholder="每行输入一个域名"></textarea>
+			</div>
+
+			<div class="hosts-edit-footer">
+				<div class="hosts-edit-hint">💡 一行一个节点域名，无需添加逗号</div>
+				<div class="hosts-edit-buttons">
+					<button type="button" class="btn btn-hosts-cancel" onclick="closeHostsEditModal()">取消</button>
+					<button type="button" class="btn btn-hosts-confirm" onclick="confirmHostsEdit()">确定</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<!-- 路径模板配置弹窗 -->
+	<div class="modal-overlay" id="pathTemplateConfigModal" onclick="closePathTemplateConfigModal(event)">
+		<div class="modal" onclick="event.stopPropagation()" style="max-width: 500px;">
+			<button type="button" class="modal-close" onclick="closePathTemplateConfigModal()">×</button>
+			<h2 class="path-template-modal-title">⚙️ 路径模板配置</h2>
+
+			<div class="path-template-hint"
+				style="font-size: 12px; color: #374151; margin-bottom: 16px; padding: 8px 12px; background-color: #f3f4f6; border-radius: 4px;">
+				💡 路径模板中必须存在路径占位符 <code
+					style="background-color: #d1d5db; padding: 2px 4px; border-radius: 2px; color: #1f2937; font-weight: 500;">{{IP:PORT}}</code>
+				才能适配路径反代
+			</div>
+
+			<div class="form-group">
+				<label for="presetTemplateSelect">预设模板</label>
+				<select id="presetTemplateSelect" onchange="onPresetTemplateChange()">
+					<option value="custom">自定义</option>
+				</select>
+			</div>
+
+			<div class="form-group">
+				<div style="display: flex; align-items: center; gap: 4px;">
+					<label for="proxyIPTemplateInput">PROXYIP路径</label>
+					<div id="proxyIPTemplateError" style="display: none; font-size: 12px; color: #ef4444;">缺少占位符
+						{{IP:PORT}}</div>
+				</div>
+				<div class="path-template-input-wrapper">
+					<input type="text" id="proxyIPTemplateInput" placeholder="proxyip={{IP:PORT}}"
+						oninput="onPathTemplateInput(); preventInvalidChars(this); ensurePathPrefix(this)"
+						onkeypress="preventInvalidCharsOnKeypress(event); preventPathPrefixDeletion(event, this)"
+						onkeydown="preventPathPrefixDeletion(event, this)">
+				</div>
+			</div>
+
+			<div class="form-group">
+				<div style="display: flex; align-items: center; gap: 4px;">
+					<label for="socks5StandardTemplateInput">SOCKS5标准路径</label>
+					<div id="socks5StandardTemplateError" style="display: none; font-size: 12px; color: #ef4444;">缺少占位符
+						{{IP:PORT}}</div>
+				</div>
+				<div class="path-template-input-wrapper">
+					<input type="text" id="socks5StandardTemplateInput" placeholder="socks5={{IP:PORT}}"
+						oninput="onPathTemplateInput(); preventInvalidChars(this); ensurePathPrefix(this)"
+						onkeypress="preventInvalidCharsOnKeypress(event); preventPathPrefixDeletion(event, this)"
+						onkeydown="preventPathPrefixDeletion(event, this)">
+				</div>
+			</div>
+
+			<div class="form-group">
+				<div style="display: flex; align-items: center; gap: 4px;">
+					<label for="socks5GlobalTemplateInput">SOCKS5全局路径</label>
+					<div id="socks5GlobalTemplateError" style="display: none; font-size: 12px; color: #ef4444;">缺少占位符
+						{{IP:PORT}}</div>
+				</div>
+				<div class="path-template-input-wrapper">
+					<input type="text" id="socks5GlobalTemplateInput" placeholder="socks5://{{IP:PORT}}"
+						oninput="onPathTemplateInput(); preventInvalidChars(this); ensurePathPrefix(this)"
+						onkeypress="preventInvalidCharsOnKeypress(event); preventPathPrefixDeletion(event, this)"
+						onkeydown="preventPathPrefixDeletion(event, this)">
+				</div>
+			</div>
+
+			<div class="form-group">
+				<div style="display: flex; align-items: center; gap: 4px;">
+					<label for="httpStandardTemplateInput">HTTP标准路径</label>
+					<div id="httpStandardTemplateError" style="display: none; font-size: 12px; color: #ef4444;">缺少占位符
+						{{IP:PORT}}</div>
+				</div>
+				<div class="path-template-input-wrapper">
+					<input type="text" id="httpStandardTemplateInput" placeholder="http={{IP:PORT}}"
+						oninput="onPathTemplateInput(); preventInvalidChars(this); ensurePathPrefix(this)"
+						onkeypress="preventInvalidCharsOnKeypress(event); preventPathPrefixDeletion(event, this)"
+						onkeydown="preventPathPrefixDeletion(event, this)">
+				</div>
+			</div>
+
+			<div class="form-group">
+				<div style="display: flex; align-items: center; gap: 4px;">
+					<label for="httpGlobalTemplateInput">HTTP全局路径</label>
+					<div id="httpGlobalTemplateError" style="display: none; font-size: 12px; color: #ef4444;">缺少占位符
+						{{IP:PORT}}</div>
+				</div>
+				<div class="path-template-input-wrapper">
+					<input type="text" id="httpGlobalTemplateInput" placeholder="http://{{IP:PORT}}"
+						oninput="onPathTemplateInput(); preventInvalidChars(this); ensurePathPrefix(this)"
+						onkeypress="preventInvalidCharsOnKeypress(event); preventPathPrefixDeletion(event, this)"
+						onkeydown="preventPathPrefixDeletion(event, this)">
+				</div>
+			</div>
+
+			<div class="path-template-buttons">
+				<button type="button" class="btn btn-primary" id="pathTemplateSaveBtn"
+					onclick="savePathTemplateConfig()" disabled>
+					保存并应用
+				</button>
+				<button type="button" class="btn btn-secondary" onclick="closePathTemplateConfigModal()">
+					关闭
+				</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 探索SOCKS5弹窗 -->
+	<div class="modal-overlay" id="exploreSocks5Modal">
+		<div class="modal">
+			<div class="modal-map-side">
+				<div id="proxy-map-socks5" class="proxy-map-container"></div>
+			</div>
+			<div class="modal-content-side">
+				<button type="button" class="modal-close" onclick="closeExploreSocks5Modal(event)"
+					style="cursor: pointer;">×</button>
+				<h2 class="section-title" style="margin-bottom: 10px; text-align: center;">🔒 获取更多 SOCKS5</h2>
+				<p style="text-align: center; color: #666; font-size: 13px; margin-bottom: 20px;">
+					代理资源来自 Github、<a href="https://t.me/Enkelte_notif" target="_blank" rel="noopener noreferrer">Notif
+						💬</a>频道、OTC大佬 等开源社区。
+				</p>
+				<div class="socks5-list-container">
+					<div class="form-group">
+						<label for="socks5RegionSelect">🏳️‍🌈 选择目标地区</label>
+						<div class="input-wrapper">
+							<select id="socks5RegionSelect" onchange="onSocks5RegionChange()"
+								style="padding-left: 16px;">
+								<option value="">加载中...</option>
+							</select>
+						</div>
+					</div>
+
+					<div class="form-group" id="socks5ProxySelectGroup">
+						<label for="socks5ProxySelect">🌐 选择目标代理</label>
+						<div class="input-wrapper">
+							<select id="socks5ProxySelect"
+								onchange="updateSocks5ConfirmButton(); updateProxyMap('socks5');"
+								style="padding-left: 16px; font-family: 'Fira Code', monospace; font-size: 12px;">
+								<option value=""></option>
+							</select>
+						</div>
+					</div>
+				</div>
+
+				<div class="btn-group"
+					style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: auto; padding-top: 20px;">
+					<button type="button" class="btn btn-primary" id="socks5ConfirmBtn" onclick="confirmSelectSocks5()">
+						确定
+					</button>
+					<button type="button" class="btn btn-secondary" onclick="closeExploreSocks5Modal(event)">
+						取消
+					</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<!-- 探索HTTP弹窗 -->
+	<div class="modal-overlay" id="exploreHTTPModal">
+		<div class="modal">
+			<div class="modal-map-side">
+				<div id="proxy-map-http" class="proxy-map-container"></div>
+			</div>
+			<div class="modal-content-side">
+				<button type="button" class="modal-close" onclick="closeExploreHTTPModal(event)"
+					style="cursor: pointer;">×</button>
+				<h2 class="section-title" style="margin-bottom: 10px; text-align: center;">🌐 获取更多 HTTP</h2>
+				<p style="text-align: center; color: #666; font-size: 13px; margin-bottom: 20px;">
+					代理资源来自 Github、<a href="https://t.me/Enkelte_notif" target="_blank" rel="noopener noreferrer">Notif
+						💬</a>频道、OTC大佬 等开源社区。
+				</p>
+				<div class="http-list-container">
+					<div class="form-group">
+						<label for="httpRegionSelect">🏳️‍🌈 选择目标地区</label>
+						<div class="input-wrapper">
+							<select id="httpRegionSelect" onchange="onHTTPRegionChange()" style="padding-left: 16px;">
+								<option value="">加载中...</option>
+							</select>
+						</div>
+					</div>
+
+					<div class="form-group" id="httpProxySelectGroup">
+						<label for="httpProxySelect">🌐 选择目标代理</label>
+						<div class="input-wrapper">
+							<select id="httpProxySelect" onchange="updateHTTPConfirmButton(); updateProxyMap('http');"
+								style="padding-left: 16px; font-family: 'Fira Code', monospace; font-size: 12px;">
+								<option value=""></option>
+							</select>
+						</div>
+					</div>
+				</div>
+
+				<div class="btn-group"
+					style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: auto; padding-top: 20px;">
+					<button type="button" class="btn btn-primary" id="httpConfirmBtn" onclick="confirmSelectHTTP()"
+						disabled>
+						确定
+					</button>
+					<button type="button" class="btn btn-secondary" onclick="closeExploreHTTPModal(event)">
+						取消
+					</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<!-- 探索HTTPS弹窗 -->
+	<div class="modal-overlay" id="exploreHTTPSModal">
+		<div class="modal">
+			<div class="modal-map-side">
+				<div id="proxy-map-https" class="proxy-map-container"></div>
+			</div>
+			<div class="modal-content-side">
+				<button type="button" class="modal-close" onclick="closeExploreHTTPSModal(event)"
+					style="cursor: pointer;">×</button>
+				<h2 class="section-title" style="margin-bottom: 10px; text-align: center;">🌐 获取更多 HTTPS</h2>
+				<p style="text-align: center; color: #666; font-size: 13px; margin-bottom: 20px;">
+					代理资源来自 Github、<a href="https://t.me/Enkelte_notif" target="_blank" rel="noopener noreferrer">Notif
+						💬</a>频道、OTC大佬 等开源社区。
+				</p>
+				<div class="http-list-container">
+					<div class="form-group">
+						<label for="httpsRegionSelect">🏳️‍🌈 选择目标地区</label>
+						<div class="input-wrapper">
+							<select id="httpsRegionSelect" onchange="onHTTPSRegionChange()" style="padding-left: 16px;">
+								<option value="">加载中...</option>
+							</select>
+						</div>
+					</div>
+
+					<div class="form-group" id="httpsProxySelectGroup">
+						<label for="httpsProxySelect">🌐 选择目标代理</label>
+						<div class="input-wrapper">
+							<select id="httpsProxySelect"
+								onchange="updateHTTPSConfirmButton(); updateProxyMap('https');"
+								style="padding-left: 16px; font-family: 'Fira Code', monospace; font-size: 12px;">
+								<option value=""></option>
+							</select>
+						</div>
+					</div>
+				</div>
+
+				<div class="btn-group"
+					style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: auto; padding-top: 20px;">
+					<button type="button" class="btn btn-primary" id="httpsConfirmBtn" onclick="confirmSelectHTTPS()"
+						disabled>
+						确定
+					</button>
+					<button type="button" class="btn btn-secondary" onclick="closeExploreHTTPSModal(event)">
+						取消
+					</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<!-- gRPC 功能提示弹窗 -->
+	<div class="modal-overlay" id="transportGrpcModal" onclick="closeTransportGrpcModal(event)">
+		<div class="modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="hideTransportGrpcTooltip()">×</button>
+			<div class="grpc-modal-body">
+				<h2 class="grpc-modal-title">⚠️ gRPC 功能提示</h2>
+				<p class="grpc-modal-desc">当前你选择了 <strong>XHTTP</strong> 或 <strong>gRPC</strong> 传输协议，使用前请确认以下两点：</p>
+				<ol class="grpc-modal-list">
+					<li>项目必须部署在 <strong>Workers</strong>（不是 Pages）。</li>
+					<li>
+						请前往 <a class="grpc-modal-link" href="https://dash.cloudflare.com/" target="_blank"
+							rel="noopener noreferrer">Cloudflare 面板</a> 为当前域名开启
+						<strong>gRPC</strong>，否则节点可能无法连接。
+						<div class="grpc-modal-path sstls-modal-path">
+							<svg class="grpc-modal-path-icon" role="presentation" xmlns="http://www.w3.org/2000/svg"
+								viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+								<path
+									d="M8 1.363A5.083 5.083 0 002.922 6.44c0 3.5 4.448 9.25 4.638 9.48h.785c.195-.25 4.732-6 4.732-9.485A5.083 5.083 0 008 1.363zm-.043 13.42c-1.08-1.478-4.035-5.75-4.035-8.343a4.078 4.078 0 118.155 0c0 2.588-3.017 6.867-4.12 8.343z">
+								</path>
+								<path
+									d="M7.98 4.25a2.25 2.25 0 100 4.5 2.25 2.25 0 000-4.5zm0 3.5A1.25 1.25 0 119.23 6.5a1.25 1.25 0 01-1.25 1.268V7.75z">
+								</path>
+							</svg>
+							<span>网络 (Network) &gt; gRPC &gt; 开启 ✅</span>
+						</div>
+					</li>
+				</ol>
+			</div>
+			<div class="grpc-modal-actions">
+				<button type="button" class="btn grpc-modal-confirm-btn" onclick="hideTransportGrpcTooltip()">我已开启
+					gRPC</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- ssTLS 关闭确认弹窗 -->
+	<div class="modal-overlay" id="ssTLSDisableModal" onclick="closeSSTLSDisableModal(event)">
+		<div class="modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="cancelDisableSSTLS()">×</button>
+			<div style="text-align: center; padding: 20px 0;">
+				<h2 style="color: #f44336; margin: 0 0 16px 0; font-size: 22px; font-weight: 700;">⚠️ 关闭 TLS传输层加密</h2>
+				<p style="margin: 0 0 12px 0; font-size: 14px; line-height: 1.6; text-align: left;">
+					🔒 你正在准备关闭 <strong>Shadowsocks</strong> 的 TLS 传输层加密。为了避免节点失联，请先确认部署环境满足要求。
+				</p>
+				<div class="sstls-modal-requirements">
+					<strong>☁️ 关闭 TLS 前，请确认以下三点：</strong>
+					<ol>
+						<li>项目必须部署在 <strong>Workers</strong>（不是 Pages）。</li>
+						<li>
+							在 Cloudflare 中关闭 “<strong>始终使用 HTTPS</strong>”
+							<div class="grpc-modal-path sstls-modal-path">
+								<svg class="grpc-modal-path-icon" role="presentation" xmlns="http://www.w3.org/2000/svg"
+									viewBox="0 0 16 16" aria-hidden="true" focusable="false" style="opacity: 0.55;">
+									<path
+										d="M12.39 6.902h-1.193V4.705a3.197 3.197 0 10-6.394 0v2.197H3.61l-.5.5V14l.5.5h8.78l.5-.5V7.402l-.5-.5zM5.803 4.705a2.197 2.197 0 014.394 0v2.197H5.803V4.705zM11.89 13.5H4.11V7.902h7.78V13.5z">
+									</path>
+									<path d="M8 8.95a.965.965 0 00-.43 1.83v1.57h.86v-1.57A.965.965 0 008 8.95z">
+									</path>
+								</svg>
+								<span>SSL/TLS &gt; 边缘证书 &gt; 始终使用 HTTPS &gt; <strong>关闭</strong></span>
+							</div>
+							或 <strong>HOST</strong> 直接使用 <strong>*.workers.dev</strong> 项目分配的域名。
+						</li>
+						<li>
+							使用的优选IP/域名的 端口 必须是 <strong>HTTP</strong> 类型端口，例如：
+							<strong>80、8080、8880、2052、2082、2086、2095</strong>。
+						</li>
+					</ol>
+				</div>
+				<div class="sstls-modal-note">
+					<p class="sstls-modal-note-title">📘 传输与加密说明</p>
+					<p>📡 关闭 TLS 后，数据将以 HTTP 明文形态传输，不再具备 TLS加密 对链路的封装与伪装能力。</p>
+					<p>🔐 但节点仍由 Shadowsocks AEAD（aes-128-gcm / aes-256-gcm）加密，流量数据本身依旧是加密传输。</p>
+					<p>✅ 总结：最终流量会以 <strong>明文的方式</strong> 传输 <strong>加密数据</strong>。</p>
+				</div>
+			</div>
+			<div style="display: flex; gap: 12px; justify-content: center;">
+				<button type="button" class="btn sstls-modal-confirm-btn" onclick="confirmDisableSSTLS()">我准备好了</button>
+				<button type="button" class="btn btn-secondary" onclick="cancelDisableSSTLS()">取消</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- HOSTS 检查提示弹窗 -->
+	<div class="modal-overlay" id="hostsMismatchModal" onclick="closeHostsMismatchModal(event)">
+		<div class="modal" onclick="event.stopPropagation()" style="max-width: 500px;">
+			<button type="button" class="modal-close" onclick="closeHostsMismatchModal()">×</button>
+			<div style="text-align: center; padding: 20px 0;">
+				<h2 style="color: #f44336; margin: 0 0 16px 0; font-size: 22px; font-weight: 700;">⚠️ 域名配置提示</h2>
+				<p style="margin: 0 0 12px 0; font-size: 14px; line-height: 1.6; text-align: left;">
+					您当前访问管理面板使用的域名是：<strong id="currentHostname" style="color: #2196F3;"></strong>
+				</p>
+				<p style="margin: 0 0 12px 0; font-size: 14px; line-height: 1.6; text-align: left; color: #f44336;">
+					<strong>⚠️ 注意：</strong>该域名 <strong>未配置为节点伪装域名</strong>。这意味着生成的订阅配置将 <strong>不会使用当前域名</strong> 作为
+					<strong>节点域名</strong>。
+				</p>
+				<p style="margin: 0 0 12px 0; font-size: 14px; line-height: 1.6; text-align: left;">
+					<strong>当前配置的节点伪装域名：</strong>
+				</p>
+				<div id="currentHosts"
+					style="margin: 0 0 16px 0; padding: 12px; background-color: transparent; border-radius: 0; text-align: left; font-size: 13px; max-height: 120px; overflow-y: auto; word-break: break-all; display: flex; flex-wrap: wrap; gap: 8px; align-content: flex-start;">
+				</div>
+				<p style="margin: 0 0 16px 0; font-size: 13px; line-height: 1.6; text-align: left;">
+					<strong>如何修改？</strong>请在"⚙️ 详细配置信息"（小白模式 / 高手模式均可查看），在"HOST"里添加您的域名"<strong id="hostToAdd"
+						style="color: #2196F3;"></strong>"，保存配置后即可生效。
+				</p>
+			</div>
+			<div style="display: flex; gap: 12px; justify-content: center;">
+				<button type="button" class="btn btn-hosts-warning" onclick="dismissHostsMismatchNotification()"
+					style="flex: 1; background: linear-gradient(135deg, #f44336 0%, #d32f2f 100%); color: #fff; border: none; padding: 12px 16px; border-radius: 6px; font-size: 14px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 12px rgba(244, 67, 54, 0.3); transition: all 0.3s ease;">我知道了！24小时内不再提示！</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- 连接复用（XHTTP xmux 参数）详细设置弹窗 -->
+	<div class="modal-overlay" id="xmuxModal" onclick="closeXmuxModal(event)">
+		<div class="modal xmux-modal" onclick="event.stopPropagation()">
+			<button type="button" class="modal-close" onclick="closeXmuxModal()">×</button>
+			<h2 class="subapi-modal-title xmux-modal-title">🔗 连接复用详细设置</h2>
+			<p class="xmux-modal-subtitle">仅 XHTTP 传输协议生效。除「保活心跳间隔」外，其余参数都支持整数或范围写法（如 16-32，客户端每次从中随机取值）。</p>
+
+			<div class="xmux-intro">
+				⚠️ <strong>6 项全部为 0</strong> 时，Xray 会套用内置默认值（并发 16-32、请求 600-900、可复用 1800-3000
+				秒，均随机）；一旦填写其中<strong>任意一项</strong>，其余项的 0 就表示「不限制」。<br>
+				范围写法形如 <strong>16-32</strong>，表示客户端每次从区间内随机取一个整数。<br>
+				官方文档：<a href="https://xtls.github.io/config/transports/xhttp.html" target="_blank"
+					rel="noopener">XHTTP 传输配置</a> · <a href="https://github.com/XTLS/Xray-core/discussions/4113"
+					target="_blank" rel="noopener">XHTTP: Beyond REALITY（XMUX 参数说明）</a>
+			</div>
+
+			<div class="xmux-grid">
+				<div class="xmux-field" id="xmuxFieldMaxConnections">
+					<div class="xmux-field-head">
+						<span class="xmux-field-name">最大连接数</span>
+						<span class="xmux-field-key">maxConnections</span>
+					</div>
+					<input type="text" id="xmuxMaxConnections" placeholder="0 或 2-4" autocomplete="off" spellcheck="false"
+						title="客户端最多同时维持的 HTTP 连接条数，可填整数或范围（如 2-4）；0 表示不限制。与「最大并发数」互斥。"
+						oninput="handleXmuxFieldInput(event, 'maxConnections')"
+						onchange="handleXmuxFieldCommit(event, 'maxConnections')">
+					<p class="xmux-field-desc">客户端最多同时维持的 HTTP 连接条数；0 表示不限制，也可填范围（如 2-4）。与「最大并发数」互斥，两者不能同时设置。</p>
+					<p class="xmux-field-error" id="xmuxErrMaxConnections"></p>
+				</div>
+
+				<div class="xmux-field" id="xmuxFieldMaxConcurrency">
+					<div class="xmux-field-head">
+						<span class="xmux-field-name">最大并发数</span>
+						<span class="xmux-field-key">maxConcurrency</span>
+					</div>
+					<input type="text" id="xmuxMaxConcurrency" placeholder="0 或 16-32" autocomplete="off" spellcheck="false"
+						title="单条 HTTP 连接上可同时承载的代理请求数，可填整数或范围（如 16-32）；0 表示不限制。与「最大连接数」互斥。"
+						oninput="handleXmuxFieldInput(event, 'maxConcurrency')"
+						onchange="handleXmuxFieldCommit(event, 'maxConcurrency')">
+					<p class="xmux-field-desc">单条 HTTP 连接上可同时承载的代理请求数，达到上限后会新建连接；0 表示不限制，可填范围（如 16-32）。与「最大连接数」互斥。</p>
+					<p class="xmux-field-error" id="xmuxErrMaxConcurrency"></p>
+				</div>
+
+				<div class="xmux-field" id="xmuxFieldCMaxReuseTimes">
+					<div class="xmux-field-head">
+						<span class="xmux-field-name">连接最大复用次数</span>
+						<span class="xmux-field-key">cMaxReuseTimes</span>
+					</div>
+					<input type="text" id="xmuxCMaxReuseTimes" placeholder="0 或 10-20" autocomplete="off" spellcheck="false"
+						title="一条连接最多被复用多少次，可填整数或范围；0 表示不限制。"
+						oninput="handleXmuxFieldInput(event, 'cMaxReuseTimes')"
+						onchange="handleXmuxFieldCommit(event, 'cMaxReuseTimes')">
+					<p class="xmux-field-desc">一条连接最多被复用多少次，达到后不再分配新请求，等最后一条请求结束后断开；0 表示不限制，可填范围。</p>
+					<p class="xmux-field-error" id="xmuxErrCMaxReuseTimes"></p>
+				</div>
+
+				<div class="xmux-field" id="xmuxFieldHMaxRequestTimes">
+					<div class="xmux-field-head">
+						<span class="xmux-field-name">连接最大请求数</span>
+						<span class="xmux-field-key">hMaxRequestTimes</span>
+					</div>
+					<input type="text" id="xmuxHMaxRequestTimes" placeholder="0 或 600-900" autocomplete="off" spellcheck="false"
+						title="一条连接最多承载多少个 HTTP 请求，可填整数或范围（如 600-900）；0 表示不限制。"
+						oninput="handleXmuxFieldInput(event, 'hMaxRequestTimes')"
+						onchange="handleXmuxFieldCommit(event, 'hMaxRequestTimes')">
+					<p class="xmux-field-desc">一条连接最多承载多少个 HTTP 请求，超过后不再复用该连接；0 表示不限制，可填范围（如 600-900）。</p>
+					<p class="xmux-field-error" id="xmuxErrHMaxRequestTimes"></p>
+				</div>
+
+				<div class="xmux-field" id="xmuxFieldHMaxReusableSecs">
+					<div class="xmux-field-head">
+						<span class="xmux-field-name">连接最长可复用秒数</span>
+						<span class="xmux-field-key">hMaxReusableSecs</span>
+					</div>
+					<input type="text" id="xmuxHMaxReusableSecs" placeholder="0 或 1800-3000" autocomplete="off" spellcheck="false"
+						title="一条连接自建立起最长可被复用的秒数，可填整数或范围（如 1800-3000）；0 表示不限制。"
+						oninput="handleXmuxFieldInput(event, 'hMaxReusableSecs')"
+						onchange="handleXmuxFieldCommit(event, 'hMaxReusableSecs')">
+					<p class="xmux-field-desc">一条连接自建立起最长可被复用的秒数，超时后不再复用；0 表示不限制，可填范围（如 1800-3000）。</p>
+					<p class="xmux-field-error" id="xmuxErrHMaxReusableSecs"></p>
+				</div>
+
+				<div class="xmux-field" id="xmuxFieldHKeepAlivePeriod">
+					<div class="xmux-field-head">
+						<span class="xmux-field-name">保活心跳间隔（秒）</span>
+						<span class="xmux-field-key">hKeepAlivePeriod</span>
+					</div>
+					<input type="text" id="xmuxHKeepAlivePeriod" placeholder="0" autocomplete="off" spellcheck="false"
+						title="H2/H3 连接的保活心跳间隔（秒），只支持整数；0 表示使用内核默认，负数表示关闭保活。"
+						oninput="handleXmuxFieldInput(event, 'hKeepAlivePeriod')"
+						onchange="handleXmuxFieldCommit(event, 'hKeepAlivePeriod')">
+					<p class="xmux-field-desc">H2/H3 连接的保活心跳间隔（秒），只支持整数；0 表示使用内核默认，负数表示关闭保活。</p>
+					<p class="xmux-field-error" id="xmuxErrHKeepAlivePeriod"></p>
+				</div>
+			</div>
+
+			<div class="xmux-buttons">
+				<button type="button" class="btn btn-secondary" id="xmuxResetBtn" onclick="resetXmuxDefaults()">还原默认参数</button>
+				<div class="xmux-btn-group">
+					<button type="button" class="btn btn-secondary" id="xmuxCancelBtn" onclick="closeXmuxModal()">取消</button>
+					<button type="button" class="btn btn-primary" id="xmuxSaveBtn" onclick="saveXmuxSettings()">保存</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<script data-cfasync="false" defer src="https://edt-glass-ui.pages.dev/assets/admin/app.97c6193be701176c.js" crossorigin="anonymous" integrity="sha384-L+kevpPzcXhR3Iha6VHKVajwZ6tkvGubrDSqs7y9Yuou6FMpsEGrMrSR5GGEo+R0"></script>
+
+</body>
+
+</html>

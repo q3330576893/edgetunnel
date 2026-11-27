@@ -1,0 +1,2 @@
+# Preserve byte-exact source, SRI assets and immutable regression baselines.
+* -text

@@ -1,0 +1,9 @@
+{
+  "name": "edgetunnel-frontend-tools",
+  "private": true,
+  "description": "Pinned build and local browser regression tools; never deployed.",
+  "dependencies": {
+    "esbuild": "0.25.12",
+    "playwright-core": "1.56.1"
+  }
+}

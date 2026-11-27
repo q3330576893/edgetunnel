@@ -1,0 +1,79 @@
+{
+  "sourceSha256": "d95cbb0441058247f55b698eead61d5c04187817de9869af3635f684f5bae4be",
+  "htmlSha256": "cfc9436e61ef0279df38e0cd28650e03bc2dd25330ce72603a645435cd6163fb",
+  "beforeSha256": "5135f47816dfa18f053c537c57b52eda60a127f2c380a464d73a4f6923b32195",
+  "sourceBytes": 1101121,
+  "beforeBytes": 1090716,
+  "beforeGzipBytes": 245388,
+  "htmlBytes": 174325,
+  "htmlGzipBytes": 38278,
+  "initialBytes": 764056,
+  "initialGzipBytes": 170746,
+  "assets": [
+    {
+      "role": "base",
+      "kind": "css",
+      "file": "assets/admin/base.e3a49cc7afefe7a8.css",
+      "url": "https://edt-glass-ui.pages.dev/assets/admin/base.e3a49cc7afefe7a8.css",
+      "integrity": "sha384-jnrTZzamLzsQ+SROhVPX6ILmcaTdzIzMsTkR4Mps4ZqcAGhW3iLayRQYQB1aRWkH",
+      "sha256": "e3a49cc7afefe7a8c22a12f5a4caa964d4e2571339220a4707bcdf4aeeb0a600",
+      "lazy": false,
+      "sourceLine": 226,
+      "originalBytes": 252035,
+      "bytes": 188545,
+      "gzipBytes": 34929
+    },
+    {
+      "role": "theme",
+      "kind": "css",
+      "file": "assets/admin/theme.bd798e2a283bee15.css",
+      "url": "https://edt-glass-ui.pages.dev/assets/admin/theme.bd798e2a283bee15.css",
+      "integrity": "sha384-+/CumrTpzrF+jOrpVBImYyYAlQ6rTxBh0mDxAU21fDuYI9dPi1nHj/JwWQuVIX7b",
+      "sha256": "bd798e2a283bee15b0eea7275b34a16b8021e56b06bb60e173dd4b7b8340cfb5",
+      "lazy": false,
+      "sourceLine": 11818,
+      "originalBytes": 24029,
+      "bytes": 21257,
+      "gzipBytes": 4725
+    },
+    {
+      "role": "optimizer",
+      "kind": "css",
+      "file": "assets/admin/optimizer.b2eb37ceca8c8d4e.css",
+      "url": "https://edt-glass-ui.pages.dev/assets/admin/optimizer.b2eb37ceca8c8d4e.css",
+      "integrity": "sha384-dfXVCKaaoQn9vD+du9uewu6fdZUY32H2QT/qLC7A3ccecC4dJ1sdlYGota+F6B43",
+      "sha256": "b2eb37ceca8c8d4eedf50166b85c225f2c11a6e4b6b53f4264485b72197d5c6e",
+      "lazy": true,
+      "sourceLine": 13890,
+      "originalBytes": 40078,
+      "bytes": 28519,
+      "gzipBytes": 6399
+    },
+    {
+      "role": "optimizer",
+      "kind": "js",
+      "file": "assets/admin/optimizer.bdddd7fca723bbf3.js",
+      "url": "https://edt-glass-ui.pages.dev/assets/admin/optimizer.bdddd7fca723bbf3.js",
+      "integrity": "sha384-poISw7TFDMLBmvYJ4qAtLLMsb9HOpCZEgDPfTAuQOZ0fpv1VtuPZex7n5O/pU80J",
+      "sha256": "bdddd7fca723bbf3d1de8331706dfdd04edf43b87e70d43dcd5a2a763e527842",
+      "lazy": true,
+      "sourceLine": 16052,
+      "originalBytes": 92058,
+      "bytes": 71065,
+      "gzipBytes": 19070
+    },
+    {
+      "role": "app",
+      "kind": "js",
+      "file": "assets/admin/app.97c6193be701176c.js",
+      "url": "https://edt-glass-ui.pages.dev/assets/admin/app.97c6193be701176c.js",
+      "integrity": "sha384-L+kevpPzcXhR3Iha6VHKVajwZ6tkvGubrDSqs7y9Yuou6FMpsEGrMrSR5GGEo+R0",
+      "sha256": "97c6193be701176cd5995f17a3986cec380ff63a72ec516809bf7d1ac3cf97c4",
+      "lazy": false,
+      "sourceLine": 19896,
+      "originalBytes": 520017,
+      "bytes": 379929,
+      "gzipBytes": 92814
+    }
+  ]
+}
