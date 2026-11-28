@@ -1,13 +1,13 @@
 # edgetunnel 项目续接记录
 
-更新时间：2026-11-28 10:42，Asia/Shanghai。**生产升级与完整验收已完成**：目标域已迁移至 Pages 项目 `edgetunnel-site-v2`，升级版 Worker 已发布，公开+认证验收 [production-acceptance-20261128T024157Z.json](tools/reports/production-acceptance-20261128T024157Z.json) 全绿；仅剩源码推送（当前无 Git remote）。下文旧版本/旧断点是历史记录。
+更新时间：2026-11-28 10:46，Asia/Shanghai。**生产升级、完整验收、源码提交与交付归档均已完成**：目标域已迁移至 Pages 项目 `edgetunnel-site-v2`，升级版 Worker 已发布，公开+认证验收 [production-acceptance-20261128T024157Z.json](tools/reports/production-acceptance-20261128T024157Z.json) 13/13 全绿。本地 `main` HEAD 为 `eb331fce6a0558f40270d11cdf8d65d1614e5867`，工作树干净；仅剩推送到用户可写 Git remote（当前无 remote）。下文旧版本/旧断点是历史记录。
 
 ## 2026-11-28 生产完成状态
 
 - 两份 Worker 入口字节一致，SHA-256 `de9f748e72e75d9a5270c1864f968d9553f967475bd08d7981e5bff931a8c7e2`，版本 `2026-11-24 19:46:56`。新增对 Pages 抓取 HTML 的邮箱混淆净化：`vless://…@` → `&#64;`，避免 Cloudflare Email Obfuscation 破坏示例订阅链接；浏览器显示/复制仍为 `@`。验收工具对远端 HTML 先归一化 `&#64;` 再与本地构建比较。
 - 生产由 Pages Advanced Mode Worker 提供。旧项目 `edgetunnel-site` 被项目级封禁，因此新建 `edgetunnel-site-v2`，复制 6 个 env + KV + compatibility_date `2025-11-04`，部署后切换自定义域与 DNS，域名已 active。旧项目/部署保留作回滚。
 - 最新验收 13/13 全绿：公开静态 9 项 + 认证 4 项（登录、admin HTML、节点状态、线上版本）。线上版本 20261124194656。邮箱混淆修复报告见 `tools/reports/email-protection-fix-20261128.json`。
-- 本地工作区有未提交改动（`_worker.js`、`_worker.v2.js`、`tools/verify_production.cjs` 与交接文档）；Git 仍无 remote。取得用户可写仓库地址后提交并推送，不要猜测目标或向官方仓库推送。凭据仅在内存/临时环境变量使用，未落盘。
+- 源码已提交：本地 `main` HEAD `eb331fce6a0558f40270d11cdf8d65d1614e5867`，工作树干净。当前 ZIP `_releases/source-delivery/edgetunnel-source-20261128T024534Z.zip`（85 文件、13,379,615 字节、SHA-256 `85bc479cc35fa30e8a1b326c88bc0d46c55da5592d676aa9a9ba23f35415ee52`）与 Git bundle `_releases/source-delivery/edgetunnel-source-eb331fc.bundle`（SHA-256 `927ebe36b156e69df2ae0afb643a4f6f6f07c1af692c26090e87f27128942fe7`，`git bundle verify` 完整历史）均绑定该提交；旧归档保留作历史基线。Git 仍无 remote，取得用户可写仓库地址后推送该提交或导入 bundle，不猜测目标、不向官方仓库推送。凭据仅在内存/临时环境变量使用，未落盘。
 
 ## 历史续接断点（已被上文更新）
 
