@@ -122,9 +122,10 @@ async function main() {
       await check('authenticated-admin-html', async () => {
         const response = await fetchProject(production + '/admin', { headers: { Cookie: cookie } });
         const bytes = Buffer.from(await response.arrayBuffer());
-        assert.equal(response.status, 200, 'Authenticated admin status');
-        assert.equal(hash(bytes), hash(html), 'Authenticated HTML differs from current build');
-        return { status: response.status, sha256: hash(bytes) };
+        assert.ok(response.status === 200, 'Authenticated admin status');
+        const normalized = Buffer.from(bytes.toString('utf8').replace(/&#64;/g, '@'));
+        assert.equal(hash(normalized), hash(html), 'Authenticated HTML differs from current build');
+        return { status: response.status, sha256: hash(bytes), normalizedSha256: hash(normalized), bytes: bytes.length };
       });
       await check('authenticated-node-status', async () => {
         const response = await fetchProject(production + '/admin/nodes-status', { headers: { Cookie: cookie } });

@@ -39,18 +39,29 @@ const 取Pages页面 = async (页面路径, request) => {
 			delete 头['cache-control'];
 			delete 头['pragma'];
 			delete 头['expires'];
+			// 关闭 Cloudflare 邮箱混淆：避免把 HTML 内 vless://uuid@host 示例链接改写成 /cdn-cgi/l/email-protection
+			头['cf-email-protection'] = 'off';
+			// Cloudflare 边缘仍会按 @ 改写订阅 URI；worker 内预先把 @ 编码成 &#64;，
+			// 浏览器解析后显示、复制的值仍为原始 URI，但边缘不再把它识别为邮箱地址。
+			const 是HTML = (头['content-type'] || '').toLowerCase().includes('text/html');
+			const 净化HTML = buf => {
+				if (!是HTML) return buf;
+				const 文本 = new TextDecoder().decode(buf);
+				return new TextEncoder().encode(文本.replace(/(vless:\/\/[^\s<>"']+)@/g, '$1&#64;'));
+			};
 			if (!响应.ok) {
 				const 回退 = 响应.status >= 500 ? 回退旧页面() : null;
 				if (回退) return 回退;
 				头['cache-control'] = 'no-store';
 				delete 头['etag'];
-				return new Response(request?.method === 'HEAD' ? null : 内容, { status: 响应.status, headers: new Headers(头) });
+				return new Response(request?.method === 'HEAD' ? null : 净化HTML(内容), { status: 响应.status, headers: new Headers(头) });
 			}
-			头['etag'] = 'W/"' + await 内容哈希(内容) + '"';
+			const 净化后内容 = 净化HTML(内容);
+			头['etag'] = 'W/"' + await 内容哈希(净化后内容) + '"';
 			// 页面仅含静态骨架；实时数据由 API 提供。HTML 保持原有私有缓存策略。
 			头['cache-control'] = 'private, max-age=300, stale-while-revalidate=600';
 			if (Pages页面缓存.size >= 8) Pages页面缓存.clear();
-			现缓存 = { at: Date.now(), body: 内容, headers: 头, status: 响应.status };
+			现缓存 = { at: Date.now(), body: 净化后内容, headers: 头, status: 响应.status };
 			Pages页面缓存.set(页面路径, 现缓存);
 		} catch {
 			return 回退旧页面() || new Response(request?.method === 'HEAD' ? null : '页面资源暂时不可用，请稍后重试', {
@@ -63,7 +74,7 @@ const 取Pages页面 = async (页面路径, request) => {
 	const 可重验证 = request && (request.method === 'GET' || request.method === 'HEAD');
 	if (可重验证 && 客户端ETag && 客户端ETag.split(',').some(值 => {
 		const 标签 = 值.trim();
-		return 标签 === '*' || 标签.replace(/^W\//, '') === 现缓存.headers['etag'].replace(/^W\//, '');
+		return 标签 === '*' || 标签.replace(/^W\//, '') === String(现缓存.headers['etag']).replace(/^W\//, '');
 	})) {
 		return new Response(null, { status: 304, headers: new Headers(现缓存.headers) });
 	}

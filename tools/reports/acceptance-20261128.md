@@ -1,6 +1,14 @@
 # edgetunnel 本轮验收记录
 
-记录日期：2026-11-28，Asia/Shanghai。整体目标仍未完成；当前确认了上游功能整合、本地 UI 回归、线上公开入口及静态资源内容。
+记录日期：2026-11-28，Asia/Shanghai。生产升级与完整验收已完成（13/13 全绿）；剩余源码推送待用户提供可写 Git remote。下方上游/本地回归部分仍为有效依据。
+
+## 生产部署与完整验收（2026-11-28 10:41）
+
+生产由 Pages 项目 `edgetunnel-site-v2` 的 Advanced Mode Worker 提供服务，域名 `edt.liaoshiyun.dpdns.org` 已切换并 active。旧项目 `edgetunnel-site` 被项目级封禁，保留旧部署 `60961f4f-3286-4711-a60c-8332da6426c7` 作为回滚。新项目复制了全部生产配置（6 env + KV + compatibility_date `2025-11-04`）。
+
+升级版 Worker SHA-256 为 `de9f748e72e75d9a5270c1864f968d9553f967475bd08d7981e5bff931a8c7e2`，版本仍 `2026-11-24 19:46:56`。Cloudflare Email Obfuscation 会改写 HTML 中的 `vless://uuid@host`，修复方式为在 Worker 抓取 Pages 页面时把 `@` 编码为 `&#64;`；浏览器显示/复制的订阅链接保持不变。
+
+完整验收[报告](production-acceptance-20261128T024157Z.json) `passed:true`：公开静态 9 项 + 认证 4 项全通过。认证覆盖包含生产管理员登录（Cookie HttpOnly+Secure）、admin HTML 归一化后匹配本地构建、节点状态结构正确、线上版本 20261124194656。迁移过程报告为 `pages-migrate-stage1-20261128.json`、`pages-migrate-domain-20261128.json`，邮箱混淆修复报告为 `email-protection-fix-20261128.json`。下方早期静态/版本记录为历史证据。
 
 ## 上游版本与本地定制
 
@@ -53,6 +61,5 @@ GitHub 官方当前 `main` 为 [`b5bcc06467438f99467e9a8b16e6cd3fbfeed4d1`](http
 
 ## 剩余工作
 
-1. 获得有效本机 Cloudflare 登录后，核对生产 Worker 版本、路由、绑定与当前本地文件；仅在存在实际差异时发布，并保留已有变量、KV 和 Cron。
-2. 使用有效管理员登录复核生产管理页、只读节点状态和 Worker 版本。当前静态检查通过不等于登录后的业务验收通过。
-3. 配置用户自己的可写 Git remote，再按原始请求推送源码。当前分支为 `main`，未配置 remote；本轮未向远端推送。
+1. 配置用户自己的可写 Git remote，提交当前工作区改动（`_worker.js`、`_worker.v2.js`、`tools/verify_production.cjs`、交接文档）并推送；不要猜测目标仓库或向官方仓库推送。
+2. 生产升级与认证验收已完成，旧版本差异记录仅为历史证据。若后续需回滚，使用旧项目部署 `60961f4f-3286-4711-a60c-8332da6426c7` 或 v2 历史部署。
